@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -31,8 +32,27 @@ type TDFeed struct {
 	//   （实测 AP 差 10 倍、EB 差 5 倍）。
 	mult float64
 
-	cDay int64
-	cTs  []Tick
+	// 预取窗口：请求第 D 天时，后台并发加载 D+1..D+tdPrefetchDays。
+	// 引擎按天顺序推进，所以串行调用也能吃满并发——外面看到的语义仍是
+	// 「按需返回某一天的 tick」，没有把并发暴露给引擎。
+	// 之前是单天缓存（cDay/cTs），950 天的 REST+JSON 完全串行：
+	// 单品种 3.8 年 user 171s（JSON 解析占大头），24 核只用到 1 核。
+	wmu sync.Mutex
+	win map[int64]*dayLoad
+}
+
+// 预取并发天数。8 天在途、每天约 4MB 解析后内存，约 35MB 峰值；
+// TDengine REST 实测单天查询 14ms，8 并发不会打满。
+const (
+	tdPrefetchDays = 8
+	tdKeepDays     = 16 // 窗口保留最近天数，防 950 天全驻留（约 70MB）
+)
+
+// dayLoad 是一天的加载状态：done 关闭后可安全读 ts/err（close 给出 happens-before）。
+type dayLoad struct {
+	done chan struct{}
+	ts   []Tick
+	err  error
 }
 
 // NewTDFeed 构造一个 TDengine tick 源。symbol 为小写品种码（如 "ap"）。
@@ -59,6 +79,7 @@ func NewTDFeed(baseURL, user, pass, symbol string, mult float64) (*TDFeed, error
 		auth: "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass)),
 		hc:   &http.Client{Timeout: 120 * time.Second},
 		mult: mult,
+		win:  map[int64]*dayLoad{},
 	}
 	tbl, err := f.resolve(strings.ToLower(symbol))
 	if err != nil {
@@ -128,10 +149,58 @@ func tickRange(ts []Tick, from, to int64) []Tick {
 	return out
 }
 
+// loadDay 返回某一天的 tick。窗口里已有就等它加载完；没有则现发起，
+// 同时把后面 tdPrefetchDays 天也丢给后台并发加载——引擎按天顺序推进，
+// 等它走到下一天时数据通常已就绪，串行调用因此能吃满多核。
 func (f *TDFeed) loadDay(day int64) ([]Tick, error) {
-	if f.cDay == day && f.cTs != nil {
-		return f.cTs, nil
+	f.wmu.Lock()
+	e := f.ensureLocked(day)
+	f.prefetchLocked(day)
+	f.evictLocked(day)
+	f.wmu.Unlock()
+	<-e.done
+	return e.ts, e.err
+}
+
+// ensureLocked 取或建某天的加载任务（调用方必须持有 wmu）。
+func (f *TDFeed) ensureLocked(day int64) *dayLoad {
+	if e, ok := f.win[day]; ok {
+		return e
 	}
+	e := &dayLoad{done: make(chan struct{})}
+	f.win[day] = e
+	go func() {
+		e.ts, e.err = f.loadDayDirect(day)
+		close(e.done)
+	}()
+	return e
+}
+
+// prefetchLocked 并发预取 day 之后的若干天（调用方必须持有 wmu）。
+func (f *TDFeed) prefetchLocked(day int64) {
+	for i := int64(1); i <= tdPrefetchDays; i++ {
+		f.ensureLocked(day + i*86400)
+	}
+}
+
+// evictLocked 丢弃 day 之前 tdKeepDays 天以外、且已加载完成的任务（调用方必须持有 wmu）。
+// 仍在加载的不删：删了会让已经拿到 *dayLoad 的调用方等不到 done。
+func (f *TDFeed) evictLocked(day int64) {
+	cut := day - tdKeepDays*86400
+	for d, e := range f.win {
+		if d >= cut {
+			continue
+		}
+		select {
+		case <-e.done:
+			delete(f.win, d)
+		default:
+		}
+	}
+}
+
+// loadDayDirect 直接向 TDengine 拉一天（不碰窗口，可被多个 goroutine 并发调用）。
+func (f *TDFeed) loadDayDirect(day int64) ([]Tick, error) {
 	// 取 5 档价 + 量：成交必须按对手方挂单量逐档吃，只取一档价会低估成本
 	// （实测 AP 一档量中位仅 11 手、p10 仅 2 手，而手数可达 10 手）。
 	sql := fmt.Sprintf(
@@ -168,7 +237,6 @@ func (f *TDFeed) loadDay(day int64) ([]Tick, error) {
 		}
 		out = append(out, t)
 	}
-	f.cDay, f.cTs = day, out
 	return out, nil
 }
 
