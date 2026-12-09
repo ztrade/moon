@@ -35,10 +35,10 @@ moon 只描述「市场怎么运作」，盯盘、信号、下单这些属于上
 ## 仓库边界
 
 **本仓库只放框架，不放任何策略。** 策略在独立仓库
-（当前是 `github.com/ztrade/futstrat`），依赖方向单向：
+（例如 `example.com/mystrat`），依赖方向单向：
 
 ```
-cmd/bt (策略仓库)  →  futstrat (策略仓库)  →  moon (本仓库)
+cmd/bt (策略仓库)  →  mystrat (策略仓库)  →  moon (本仓库)
 ```
 
 框架永不 import 策略。这样框架的 API 一旦稳定就能冻结，加策略不必动框架。
@@ -50,17 +50,22 @@ cmd/bt (策略仓库)  →  futstrat (策略仓库)  →  moon (本仓库)
 
 ```bash
 # 在策略仓库里
-cd ../futstrat
+cd ../mystrat
 go build -o /tmp/bt ./cmd/bt
 
 /tmp/bt -list                              # 列出策略
-/tmp/bt -strategy chan30_v16 -symbol ap -start 2026-08-01 -end 2026-11-01
+/tmp/bt -strategy my -symbol ap -start 2026-08-01 -end 2026-11-01
 /tmp/bt ... -json                          # 结果以 JSON 打到 stdout，可直接 | jq
 /tmp/bt ... -report-json out.json          # 结果另存 JSON 文件（文本报告照常打印）
 /tmp/bt ... -out trades.csv                # 逐笔明细 CSV
 ```
 
 完整参数用 `bt -h` 查看。
+
+给 AI 编码助手用的完整使用 skill（策略接口、回测参数、语义约束、示例）在
+[`doc/skills/moon-strategy/SKILL.md`](doc/skills/moon-strategy/SKILL.md)。
+在 opencode 中把 `doc/skills` 加入 `skills.paths`，或把该目录复制/软链到
+`.opencode/skills/moon-strategy`，即可自动加载。
 
 **数据只有一条来源**：TDengine `ctp` 库的 tick（ctpmonitor 采集入库）。
 bar 由 tick 现合成（`AggregateTicks`），撮合走 tick 的真实盘口。
@@ -126,7 +131,7 @@ package main
 
 import (
 	"github.com/ztrade/moon/runner"
-	_ "github.com/ztrade/futstrat"
+	_ "example.com/mystrat"
 )
 
 func main() { runner.Main() }

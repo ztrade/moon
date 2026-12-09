@@ -14,11 +14,11 @@
 | 回测与实盘**共用同一份策略代码** | 图形界面 |
 | 核心逻辑能在 `go test` 里毫秒级验证 | 兼容任何第三方插件 ABI |
 
-仓库边界：**本仓库只有框架，没有策略**。策略在独立 module（当前
-`github.com/ztrade/futstrat`），依赖方向单向：
+仓库边界：**本仓库只有框架，没有策略**。策略在独立 module（例如
+`example.com/mystrat`），依赖方向单向：
 
 ```
-cmd/bt (策略仓库)  →  futstrat (策略仓库)  →  moon (本仓库)
+cmd/bt (策略仓库)  →  mystrat (策略仓库)  →  moon (本仓库)
 ```
 
 框架永不 import 策略，因此 API 可以冻结，加策略不必动框架。

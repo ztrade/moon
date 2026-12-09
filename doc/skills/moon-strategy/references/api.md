@@ -1,0 +1,382 @@
+# moon API 参考
+
+权威定义以源码为准：`strategy.go`、`ctx.go`、`bar.go`、`tick.go`、`engine.go`、
+`spec*.go`、`stats.go`、`risk.go`、`tick_td.go`、`runner/runner.go`。
+本文件是使用视角的摘要，字段语义以源码注释为准。
+
+## 1. Strategy 与注册
+
+```go
+type Strategy interface {
+	Name() string
+	ParamSpec() []ParamDef
+	Init(p Params) error
+	OnTick(c Context)
+	OnBar(c Context)
+}
+
+type ParamDef struct {
+	Name    string
+	Desc    string
+	Default float64
+}
+
+type Params map[string]float64
+func (p Params) F(k string) float64
+func (p Params) I(k string) int
+```
+
+- `Name()` 应与 `moon.Register` 的键一致，runner 用键查找策略。
+- `ParamSpec()` 用于补齐默认值与文档化；未声明的参数不会自动出现。
+- `Init` 在回测开始前调用一次；参数已由 `FillDefaults` 补齐。
+- `OnTick` 每笔行情一次，`OnBar` 每根 bar 收盘一次；同一根内先 tick 后 bar。
+- 注册：`moon.Register(name, func() moon.Strategy { return &X{} })`。
+- 查找：`moon.New(name)`、`moon.Names()`；参数补齐：`moon.FillDefaults(s, p)`。
+
+## 2. Context（as-of 的唯一窗口）
+
+```go
+type Context interface {
+	History(n int) []Bar
+	Tick() *Tick
+	Now() int64
+	Position() Position
+	Equity() float64
+
+	Enter(dir int, stop, target float64) (int64, error)
+	EnterLimit(dir int, limitPx, stop, target float64) (int64, error)
+	ExitPart(frac float64) (int64, error)
+	ExitAll() (int64, error)
+	Cancel(id int64) error
+	CancelAll() int
+
+	SetStops(stop, target float64)
+	Log(format string, args ...any)
+}
+```
+
+| 方法 | 语义 |
+|---|---|
+| `History(n)` | 最近 n 根已收盘 bar（含当前根，仅 `OnBar` 时含刚收盘那根）。返回副本，n 超界自动截断。`OnTick` 里右端是上一根，**不含正在形成的 bar**。 |
+| `Tick()` | 当前行情，仅在 `OnTick` 内非 nil；含 `Bids/Asks` 5 档。`OnBar` 里为 nil。 |
+| `Now()` | 当前 bar 开始时间（unix 秒）。空窗 tick 返回其所属空窗窗口起点，恒不晚于行情时刻。 |
+| `Position()` | 聚合**净**头寸（`Dir` + `Lots`）；多空同时存在时只显示净额。 |
+| `Equity()` | 当前权益。`OnTick` 用当前 tick 最新价估值，不会泄漏未收盘 bar 的 Close。 |
+| `Enter` | 市价开仓。`dir` 为 `1/-1`；`stop` 必须 >0 且方向正确；`target=0` 不设止盈。返回委托 ID。 |
+| `EnterLimit` | 限价开仓。买单要求对手卖一 ≤ limit、卖单要求买一 ≥ limit 才可成交；未到价留在队列里等。 |
+| `ExitPart(frac)` | 平掉当前仓位的一部分，`frac ∈ (0,1]`，按方向 FIFO。 |
+| `ExitAll` | 多空全部平仓。 |
+| `Cancel/CancelAll` | 撤销未成交委托；已成交/已作废的 Cancel 返回 error。 |
+| `SetStops` | 修改所有持仓的止损/止盈；**传 0 表示取消该项**。 |
+| `Log` | 受 `Config.Verbose` 控制的日志。 |
+
+### 委托与成交时序
+
+- 所有下单都进 FIFO 委托队列，`Context` 只负责提交，不立即成交。
+- 每个 tick：`execOrders`（撮合挂单）→ 止损/止盈/强平 → `OnTick`。
+- bar 收盘：采样权益 → `OnBar`。
+- 所以 `OnTick` 下的单在**下一个 tick**成交；`OnBar` 下的单在**下一根 bar 的第一条
+  tick** 成交。`OnTick` 当笔不能成交（否则等于同一笔行情既决策又成交）。
+- 限价单未到价会一直挂着，直到成交或 `Cancel/CancelAll`。
+- 待成交委托上限 16 张，超过返回 error。
+- 开仓在撮合时才校验止损/止盈方向、禁开窗口、手数与保证金；被拒开仓计
+  `Result.Rejected`（保证金/手数）或记 `Warnings`（禁开/强平窗口丢单）。
+
+## 3. 数据类型
+
+### Bar
+
+```go
+type Bar struct {
+	Start      int64   // 开始时间，unix 秒（CST）
+	TradingDay int     // 交易所交易日 YYYYMMDD，0=未知
+	Open, High, Low, Close float64
+	Volume     float64
+}
+```
+
+`TradingDay` 来自 tick 的 CTP 字段；夜盘归属于下一交易日。
+
+### Tick / Level
+
+```go
+type Level struct { Px, Vol float64 }
+
+type Tick struct {
+	Ts         float64 // 秒，含小数（CTP 约 500ms 快照）
+	Last       float64 // 最新价（已是每手名义价）
+	Volume     float64 // 交易日累计成交量
+	TradingDay string  // 交易所交易日
+	Bids       [5]Level
+	Asks       [5]Level
+}
+```
+
+### 方向、持仓、出场原因
+
+```go
+type Dir int
+const ( Flat Dir = 0; Long Dir = 1; Short Dir = -1 )
+
+type Position struct { Dir Dir; Lots float64 }
+func (p Position) IsZero() bool
+
+type ExitReason string
+const (
+	ExitStop   ExitReason = "stop"   // 止损
+	ExitTarget ExitReason = "target" // 止盈
+	ExitFlat   ExitReason = "flat"   // 时段强平
+	ExitSignal ExitReason = "signal" // 策略主动平仓
+	ExitEnd    ExitReason = "end"    // 回测结束强平
+)
+```
+
+### Trade（一条平仓腿）
+
+```go
+type Trade struct {
+	Tag      string
+	Symbol   string
+	Seq      int
+	Dir      Dir
+	EntryTs  int64
+	ExitTs   int64
+	EntryPx  float64
+	ExitPx   float64
+	Lots     float64
+	OpenID   int64   // 同一笔开仓的部分平仓共享
+	StopPx   float64
+	Risk     float64 // |入场价-止损价|，价格单位
+	R        float64
+	Fees     float64
+	Reason   ExitReason
+}
+```
+
+## 4. Config / Result
+
+```go
+type Config struct {
+	Spec       Spec
+	Bars       []Bar
+	InitEquity float64
+
+	RiskMoney    float64
+	MaxLots      float64
+	MarginCapPct float64
+	FeeMult      float64
+	FlatBefore   int
+	TargetFrac   float64
+	Feed         TickFeed
+	BarSeconds   int64
+	From         int64
+	To           int64
+	Verbose      bool
+	Tag          string
+	Contract     string
+}
+```
+
+必填与默认：
+
+- `Spec.Code` 必填；`Spec.Validate()` 会检查乘数、保证金率、费率。
+- `Bars` 不能为空；`InitEquity > 0`。
+- `RiskMoney` 与 `MaxLots` 至少一个 >0。
+- `Feed` 必填（tick 级框架）。
+- `BarSeconds` 必须与 bar 周期一致（如 30m=1800），否则 tick 窗口会错位并记 warning。
+- `MarginCapPct <= 0` 时取 40；`FeeMult <= 0` 时取 1；
+  `TargetFrac <= 0` 时止盈全平；`FlatBefore=0` 表示不强制平仓。
+- `From/To` 给出回测区间起止（unix 秒），用于把首根 bar 之前、bar 之间、
+  末根 bar 之后的空窗行情也喂进撮合与 `OnTick`。0 表示不额外消费。
+- `Contract` 非空时启用 `Spec.Rules` 的按合约/月份覆盖。
+- `Tag` 写进每笔 `Trade`，多臂合并统计必须不同。
+
+```go
+type Result struct {
+	Trades     []Trade
+	Equity     []float64 // 逐 bar 权益
+	InitEquity float64
+	EndEquity  float64
+	Fees       float64
+	Bars       int
+	Rejected   int
+	MaxDD      float64
+	Risk       RiskStats
+	Warnings   []string
+}
+```
+
+`moon.Run(s Strategy, cfg Config) (*Result, error)` 跑一次回测。
+
+## 5. 品种 Spec 与 spec JSON
+
+```go
+type Spec struct {
+	Code       string
+	Exchange   string
+	Mult       float64 // 乘数：仅用于把 CTP 原始报价换算成每手名义价
+	MarginRate float64 // 保证金率，百分数（14 = 14%）
+	FeeOpen    float64
+	FeeClose   float64
+	FeeToday   float64
+	FeeByMoney bool // true=费率是成交额万分之 X；false=元/手
+	NightEnd   int  // 夜盘结束 HHMM，0=无夜盘
+	DayEnd     int  // 日盘结束 HHMM，默认 1500
+	Rules      []SpecRule
+}
+```
+
+- 库内价格统一为**每手名义价**：`PnL = Δprice × lots`，保证金 =
+  `price × 手数 × MarginRate/100`。不要再次乘 `Mult`。
+- 手续费：`FeeByMoney=true` 时 `px*lots*rate/10000`，否则 `lots*rate`；
+  平今用 `FeeToday`，否则用 `FeeClose`。结果再乘 `FeeMult`。
+- 内置品种：`eb pp l eg jm bu fu br ap ma`。
+- 查询/注册：`LookupSpec`、`BuiltinSpec`、`BuiltinCodes`、`RegisterSpec`。
+- 文件加载：`LoadSpecFile(path)`；导出模板：`DumpSpecs()`（runner 的 `-dump-spec`）。
+- 规则匹配优先级：具体合约 > 按月份 > 无条件；多个条件同时给出时须全部满足。
+  覆盖字段是指针，省略=沿用默认，`0`=真的免费。
+- `Effective(contract)` 返回折叠规则后的 Spec；引擎启动时算一次。
+  主连回测不传 `contract` 时，按月份分化的规则不生效（已知偏差）。
+
+spec JSON 示例：
+
+```json
+{
+  "note": "交易所公布标准，不含期货公司加收",
+  "specs": [
+    {
+      "code": "fu", "exchange": "SHFE", "mult": 10, "marginRate": 22,
+      "feeOpen": 0.1, "feeClose": 0.1, "feeToday": 0, "feeByMoney": true,
+      "nightEnd": 2300,
+      "rules": [
+        {"contracts": ["fu2607"], "feeOpen": 1, "feeClose": 1, "feeToday": 3},
+        {"months": [1, 5, 9], "feeOpen": 0.5, "feeClose": 0.5, "feeToday": 0}
+      ]
+    }
+  ]
+}
+```
+
+## 6. 数据源与 bar 合成
+
+```go
+type TickFeed interface {
+	Ticks(from, to int64) ([]Tick, error) // [from, to)，按时间升序
+}
+```
+
+- `moon.AggregateTicks(ticks []Tick, period int64) []Bar`：纯函数，period 为**秒**
+  （1m=60、30m=1800）。
+- `moon.NewTDFeed(baseURL, user, pass, symbol string, mult float64) (*TDFeed, error)`：
+  symbol 小写；自动解析 `ctp` 库中 `t_<code>_____<16位hex>` 主连子表。
+- `(*TDFeed).Ticks(from, to)`：实现 `TickFeed`，按天缓存。
+- `(*TDFeed).BarsFromTicks(from, to, period)`：分段拉 tick 合成 bar。
+- `(*TDFeed).BarsCached(cacheDir, symbol, from, to, period)`：先查本地缓存，
+  未命中再合成并写回；period 同样是**秒**。返回 `(bars, fromCache, err)`。
+- 缓存默认目录 `~/.cache/moon`；key 含品种、周期、区间、乘数与合成口径版本。
+- `mult` 必须与 `Spec.Effective(contract).Mult` 一致：合成 bar 与撮合共用它换算价格。
+
+合成口径（详见 `aggregate_tick.go` 注释）：
+
+1. 只有累计 `Volume` 增加的 tick 才算成交并参与 OHLC。
+2. 成交量增量归属到后一笔 tick 所在 bar（与 ctpmonitor 一致）。
+3. 全局第一条与 `TradingDay` 变化后的第一条只作累计量基准（inc=0）。
+4. 负增量按 0；整周期无成交不产 bar，不补空 bar。
+5. bar 的 Start 对齐 epoch 周期边界；分段拉取不会劈开 bar。
+
+## 7. 统计与风险
+
+```go
+type Stats struct { N int; MeanR, MedianR, WinRate, TStat, SumR float64 }
+func CalcStats(rs []float64) Stats
+func RS(trades []Trade) []float64
+func NetPerRisk(trades []Trade) float64
+func SplitHalf(trades []Trade) (Stats, Stats)
+func MaxDrawdown(init float64, eq []float64) float64
+```
+
+- `RS` 按 `(Tag, OpenID)` 把部分平仓的腿合并成回合，再按手数加权；
+  合并多臂结果时每个臂必须不同 `Tag`。
+- `CalcStats` 的 R 是**毛 R**（未扣手续费）；`TStat` 用总体标准差，仅作粗判。
+- `NetPerRisk` = `(毛利 - 手续费) / Σ(risk × lots)`，与权益同号；扣费后应看它，
+  不要看每笔净 R 的简单平均。
+- `SplitHalf` 按回合进场时间中位数切前后半；不同号说明结论不稳。
+- `RiskStats`：`Days/ActiveDays/WinDays/AnnualReturn/AnnualVol/Sharpe/Sortino/Calmar/MaxDD`，
+  由**日收益**推导，年化系数 252。`Result.Risk` 已算好。
+
+## 8. runner 命令行
+
+策略仓库的执行器只需：
+
+```go
+package main
+
+import (
+	"github.com/ztrade/moon/runner"
+	_ "example.com/mystrat"
+)
+
+func main() { runner.Main() }
+```
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `-list` | — | 列出已注册策略并退出 |
+| `-strategy` | 空 | 策略名（必填，除 `-list/-dump-spec`） |
+| `-symbol` | 空 | 单品种小写代码（必填） |
+| `-param` | `{}` | 策略参数 JSON |
+| `-start` | `2023-01-01` | 开始日期（CST） |
+| `-end` | `2026-11-01` | 结束日期，**不含当日** |
+| `-equity` | `100000` | 初始权益 |
+| `-risk` | `1000` | 单笔风险预算（元） |
+| `-maxlots` | `0` | 手数上限，0=不限 |
+| `-margin-cap` | `40` | 保证金占用上限（% 权益） |
+| `-tag` | 自动指纹 | 多臂标签；空时按策略名+参数+品种+区间等生成 |
+| `-flat-before` | `30` | 时段结束前强平分钟数 |
+| `-tf` | `30` | 合成周期（分钟） |
+| `-fee-mult` | `1` | 费率倍数 |
+| `-out` | 空 | 逐笔 CSV 路径 |
+| `-json` | `false` | 报告 JSON 打到 stdout |
+| `-report-json` | 空 | 报告 JSON 写入文件（文本报告照常打印） |
+| `-verbose` | `false` | 打印策略日志 |
+| `-td-url` | `http://127.0.0.1:6041/rest/sql` | TDengine REST |
+| `-td-user` / `-td-pass` | `root` / `taosdata` | TDengine 认证 |
+| `-cache` | `~/.cache/moon` | bar 缓存目录；空=禁用 |
+| `-contract` | 空 | 具体合约，启用 spec 规则 |
+| `-spec` | 空 | 品种参数 JSON |
+| `-dump-spec` | `false` | 导出当前品种参数 JSON |
+
+runner 只跑**单品种**；多品种请用脚本循环（每个品种是独立账户，不是组合回测）。
+
+### 逐笔 CSV 列
+
+`tag, openId, symbol, seq, dir, entryTs, exitTs, entryPx, exitPx, lots, stopPx,
+risk, r, fees, reason`
+
+部分平仓会产生多条腿，用 `(tag, openId)` 合并回同一回合。
+
+### 报告 JSON 顶层字段
+
+`strategy, symbol, start, end, tf, fee_mult, bar_from_cache, bars, legs, rounds,
+rejected, r{...}, net_per_risk, half{...}, equity{...}, risk{...}, cost{...},
+exits{...}, warnings`
+
+字段名是稳定契约；新增只追加。
+
+## 9. 直接调用 moon.Run
+
+不用 runner 时（例如在 `go test` 里用内存数据）：
+
+1. 生成或读取 tick，`AggregateTicks(ticks, barSeconds)` 得到 `Config.Bars`。
+2. 实现 `TickFeed`，按 `[from,to)` 返回同一批 tick。
+3. `Config.Feed`、`Config.BarSeconds` 必须与实际 bar 周期一致。
+4. 给了 `Config.From/To` 才会消费首尾空窗行情；否则从首根 bar 窗口开始。
+5. `Spec` 用 `LookupSpec(code)` 或手工构造；`Mult` 必须与生成 tick 时使用的乘数一致。
+
+```go
+res, err := moon.Run(strategy, moon.Config{
+	Spec: spec, Bars: bars, Feed: feed, BarSeconds: 1800,
+	InitEquity: 100000, RiskMoney: 1000,
+	From: from, To: to,
+})
+```

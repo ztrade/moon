@@ -5,7 +5,7 @@
 //
 //	import (
 //	    "github.com/ztrade/moon/runner"
-//	    _ "github.com/ztrade/futstrat"
+//	    _ "example.com/mystrat"
 //	)
 package runner
 
