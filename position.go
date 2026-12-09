@@ -11,6 +11,8 @@ type lot struct {
 	lots      float64 // 手数
 	entryPx   float64 // 成交均价
 	entryTs   int64   // 入场时刻
+	id        int64   // 持仓笔 ID：回合统计按它归组，避免同秒同向的独立开仓被合并
+	born      int64   // 建仓时的行情序号：本笔行情内不判出场（避免「刚成交就止损」）
 	stop      float64 // 止损位
 	target    float64 // 止盈位（0 = 不设）
 	risk      float64 // 每手风险 = |entryPx - stop|

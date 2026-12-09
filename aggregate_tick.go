@@ -9,13 +9,17 @@ package moon
 //
 //  1. **只有累计 Volume 增加的 tick 才算成交**，才参与 OHLC。无成交快照被跳过，
 //     否则分钟边界的残值会变成下一根的开盘价。
-//  2. **每个周期的第一条 tick 只作累计量基准**（inc=0）。否则一条「整夜累计量」会灌进
-//     开盘第一根 bar，造出量级差几万倍的假 bar。
-//  3. **TradingDay 变化时同样只作基准**。CTP 的 Volume 是交易日累计量：
+//  2. **成交量的增量归属到「后一笔 tick 所在的 bar」**：新 bar 的第一条 tick 会把
+//     它与上一笔 tick 之间的成交量计入本 bar。两笔快照跨着 bar 边界时无法按时间切分，
+//     与 ctpmonitor 口径一致（它同样把增量记到当前 tick 的分钟）——不要在这里
+//     把每个周期的第一条 tick 当基准丢增量，那样成交量会系统性少掉边界那一口。
+//  3. **全局第一条 tick 只作累计量基准**（inc=0）。否则查询窗口起点之前累积的
+//     「整夜量」会灌进第一根 bar，造出量级差几万倍的假 bar。
+//  4. **TradingDay 变化时同样只作基准**。CTP 的 Volume 是交易日累计量：
 //     有夜盘品种从 21:00 起算，无夜盘品种从日盘开盘起算。
-//  4. **负增量一律按 0 处理**，不用当前累计值填补。任何断采/重启都会造成负增量，
+//  5. **负增量一律按 0 处理**，不用当前累计值填补。任何断采/重启都会造成负增量，
 //     拿累计值填补就会伪造尖峰。
-//  5. **整周期无成交则不产 bar**，不补空 bar。
+//  6. **整周期无成交则不产 bar**，不补空 bar。
 //
 // period 为周期秒数（1m=60、30m=1800）。返回的 bar 按 Start 升序，
 // Start 对齐到周期边界（epoch 秒），Close/Volume 只反映真实成交。
@@ -73,7 +77,8 @@ func (a *tickAgg) Add(ticks []Tick) {
 		b := int64(t.Ts) / a.period * a.period
 		if !a.has || b != a.cur.Start {
 			a.flush()
-			a.cur = Bar{Start: b, Open: t.Last, High: t.Last, Low: t.Last, Close: t.Last}
+			a.cur = Bar{Start: b, Open: t.Last, High: t.Last, Low: t.Last, Close: t.Last,
+				TradingDay: parseTradingDay(t.TradingDay)}
 			a.has = true
 		}
 		if t.Last > a.cur.High {
@@ -85,6 +90,21 @@ func (a *tickAgg) Add(ticks []Tick) {
 		a.cur.Close = t.Last
 		a.cur.Volume += inc
 	}
+}
+
+// parseTradingDay 把 CTP 的 "YYYYMMDD" 转成 int；解析不了返回 0（交由调用方兜底）。
+func parseTradingDay(s string) int {
+	if len(s) != 8 {
+		return 0
+	}
+	n := 0
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return 0
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n
 }
 
 func (a *tickAgg) flush() {

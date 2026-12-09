@@ -21,35 +21,88 @@ type RiskStats struct {
 	WinDays      float64 // 活跃日中的盈利比例 %
 }
 
+// DailyCross 尾段行情跨入新交易日的采样。
+type DailyCross struct {
+	// Day 跨入前的交易日（这一天的收益用 Eq 结算）。
+	Day int
+	// Eq 切换那一刻的权益（切换前按上一笔行情估值）。
+	Eq float64
+}
+
+// DailyReturnsEnd 描述回测**末尾**最后一笔权益样本的交易日归属。
+//
+// 尾段行情（Config.To 之后的空窗 tick）可能跨入新交易日却不产生新 bar，
+// 结束强平的盈亏若不切开记，会被并入末根 bar 所属日的收益，日数/日收益/
+// 风险指标全部失真。零值表示「无尾段跨日」：与旧口径一致。
+type DailyReturnsEnd struct {
+	// Day 最后一笔权益样本（equity 末项）所属的交易日；0 = 末根 bar 的交易日。
+	Day int
+	// Crosses 尾段行情逐次跨入新交易日的采样（时间顺序）。
+	// 第一条结算末根 bar 所属日，之后每条结算一个中间交易日——
+	// 尾段连续跨过多个交易日时每天一条，不能只留最后一次。
+	Crosses []DailyCross
+	// LastBarEq 末根 bar 收盘时的权益采样（equity 末项被最终权益覆盖前的值）。
+	// 首笔尾段行情就已在新交易日（没有任何跨日采样）时，用它兜底结算末根 bar 的日。
+	LastBarEq float64
+}
+
 // DailyReturns 从逐 bar 权益序列提取**每个交易日的收益**。
 //
 // 交易日边界用 TradingDay（夜盘归下一交易日），所以日内策略每天一条收益；
 // 持仓过夜的策略也只在交易日切换时结算一次。
 // init 是起始权益，作为第一天的基准。
-func DailyReturns(bars []Bar, equity []float64, init float64) []float64 {
+func DailyReturns(bars []Bar, equity []float64, init float64, end DailyReturnsEnd) []float64 {
 	if len(bars) == 0 || len(bars) != len(equity) || init <= 0 {
 		return nil
 	}
 	var out []float64
 	prev := init
-	curDay := TradingDay(bars[0].Start)
+	dayOf := func(i int) int {
+		if bars[i].TradingDay != 0 {
+			return bars[i].TradingDay
+		}
+		return TradingDay(bars[i].Start)
+	}
+	curDay := dayOf(0)
 	for i := 1; i < len(bars); i++ {
-		d := TradingDay(bars[i].Start)
+		d := dayOf(i)
 		if d == curDay {
 			continue
 		}
 		// bars[i-1] 是上一交易日的最后一根
-		end := equity[i-1]
-		if prev > 0 && end > 0 {
-			out = append(out, end/prev-1)
-			prev = end
+		dayEnd := equity[i-1]
+		if prev > 0 && dayEnd > 0 {
+			out = append(out, dayEnd/prev-1)
+			prev = dayEnd
 		}
 		curDay = d
 	}
-	// 最后一天
-	end := equity[len(equity)-1]
-	if prev > 0 && end > 0 {
-		out = append(out, end/prev-1)
+	// 最后一天：equity 末项是结束强平后的最终权益，其交易日由 end.Day 决定。
+	final := equity[len(equity)-1]
+	if end.Day > 0 && end.Day != curDay {
+		// 尾段跨入新交易日：逐日结算。第一条跨日采样结算末根 bar 所属日
+		// （首笔尾段行情就已在新交易日时，用末根收盘采样兜底），之后每条采样
+		// 结算一个中间交易日，最终权益结算最后一天。
+		chain := make([]float64, 0, len(end.Crosses)+1)
+		if len(end.Crosses) == 0 || end.Crosses[0].Day != curDay {
+			chain = append(chain, end.LastBarEq)
+		}
+		for _, x := range end.Crosses {
+			chain = append(chain, x.Eq)
+		}
+		for _, eq := range chain {
+			if prev > 0 && eq > 0 {
+				out = append(out, eq/prev-1)
+				prev = eq
+			}
+		}
+		if prev > 0 && final > 0 {
+			out = append(out, final/prev-1)
+		}
+		return out
+	}
+	if prev > 0 && final > 0 {
+		out = append(out, final/prev-1)
 	}
 	return out
 }

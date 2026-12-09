@@ -7,17 +7,6 @@
 //	    "github.com/ztrade/moon/runner"
 //	    _ "github.com/ztrade/futstrat"
 //	)
-//	func main() { runner.Main() }
-//
-// 依赖方向因此是单向的：cmd → 策略 → 框架，框架永不 import 策略。
-//
-// 单品种（详细报告）：
-//
-//	bt -strategy chan30_v16 -symbol eb -start 2023-01-01 -end 2026-11-01
-//
-// 列出已注册策略：
-//
-//	bt -list
 package runner
 
 import (
@@ -25,8 +14,10 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"hash/fnv"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -47,6 +38,7 @@ func parseDay(s string) (int64, error) {
 type opts struct {
 	strategy, paramS, startS, endS   string
 	equity, risk, maxLots, marginCap float64
+	tag                              string
 	flatBefore, tf                   int
 	feeMult                          float64
 	verbose                          bool
@@ -56,7 +48,11 @@ type opts struct {
 	specFile                         string
 	feeds                            map[string]*moon.TDFeed
 	startTs, endTs                   int64
-	bars                             map[string][]moon.Bar // 按品种缓存，多臂扫描不重复读库
+	// bars 按 (品种:乘数) 缓存，多臂扫描不重复读库。
+	// 键必须带乘数：-spec 的合约规则可以覆盖 Mult，不同合约的 bar 价格量纲不同，
+	// 只按品种键会拿错量纲的 bar 去撮合。
+	bars         map[string][]moon.Bar
+	barFromCache bool // 本次回测的 bar 是否命中本地缓存（写进报告便于核对数据来源）
 }
 
 // defaultCacheDir 默认缓存目录，避免每次回测都从 1800 万条 tick 重合成。
@@ -65,10 +61,50 @@ func defaultCacheDir() string {
 	if err != nil {
 		return ""
 	}
-	return filepath.Join(h, "futcore")
+	return filepath.Join(h, "moon")
 }
 
 // Main 是回测执行器入口。策略由使用方通过 import 副作用注册。
+// resolveTag 决定这一臂的标签。
+//
+// 多臂扫描时若每个臂都用策略名当 Tag，(Tag, OpenID) 归组会把不同臂的
+// 同号仓合并。默认用「策略名 + 全部影响结果的输入」做指纹：
+//
+//	策略名、策略参数、risk / maxlots / margin-cap / fee-mult、
+//	品种、周期、区间
+//
+// 少任何一项，用它做扫描时各臂的 Tag 就还是一样。输入相同 ⇒ 指纹相同 ⇒
+// 结果可复现；输入不同 ⇒ Tag 不同 ⇒ 合并统计不会串。显式 -tag 则覆盖。
+func resolveTag(explicit, strategy string, p moon.Params, o *opts, symbol string, spec moon.Spec) string {
+	if explicit != "" {
+		return explicit
+	}
+	keys := make([]string, 0, len(p))
+	for k := range p {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys) // map 遍历顺序随机，不排序会导致同输入算出不同指纹
+	h := fnv.New64a()
+	fmt.Fprintf(h, "%s|", strategy)
+	for _, k := range keys {
+		fmt.Fprintf(h, "%s=%v;", k, p[k])
+	}
+	// 初始权益决定保证金允许的手数；品种规格决定乘数、费率与保证金率。
+	//
+	// 必须用 **Effective(contract) 之后**的值：-spec 里的 Rules 会按合约/月份
+	// 覆盖乘数、保证金率与三档费率（例如 fu2607 的手续费是默认档的 40 倍）。
+	// 直接哈希原始 spec 会把「同一份 spec、不同合约」算出同一个指纹——那正是
+	// 费率分化生效的两种回测，结果不同却混在一起。
+	eff := spec.Effective(o.contract)
+	fmt.Fprintf(h, "|risk=%g|maxlots=%g|margincap=%g|feemult=%g|flat=%d|equity=%g|sym=%s|tf=%d|from=%d|to=%d|contract=%s|spec=%s|mult=%g|margin=%g|feeOpen=%g|feeClose=%g|feeToday=%g|feeByMoney=%v|nightEnd=%d|dayEnd=%d|rules=%d",
+		o.risk, o.maxLots, o.marginCap, o.feeMult, o.flatBefore, o.equity,
+		symbol, o.tf, o.startTs, o.endTs, o.contract,
+		o.specFile, eff.Mult, eff.MarginRate,
+		eff.FeeOpen, eff.FeeClose, eff.FeeToday, eff.FeeByMoney,
+		eff.NightEnd, eff.DayEnd, len(spec.Rules))
+	return fmt.Sprintf("%s:%016x", strategy, h.Sum64())
+}
+
 func Main() {
 	var (
 		symbol     = flag.String("symbol", "", "单品种代码（详细报告）")
@@ -80,8 +116,9 @@ func Main() {
 		risk       = flag.Float64("risk", 1000, "单笔风险预算（元），用于定手数")
 		maxLots    = flag.Float64("maxlots", 0, "手数上限，0=不限")
 		marginCap  = flag.Float64("margin-cap", 40, "保证金占用上限（占权益%）")
+		tag        = flag.String("tag", "", "标签：多臂合并统计时区分不同臂。空=自动用「策略名+参数指纹」")
 		flatBef    = flag.Int("flat-before", 30, "时段结束前多少分钟强制平仓")
-		tf         = flag.Int("tf", 30, "合成周期（根 1m）")
+		tf         = flag.Int("tf", 30, "合成周期（分钟，1=1m）")
 		feeMult    = flag.Float64("fee-mult", 1, "费率倍数（把滑点并进成本）")
 		outCSV     = flag.String("out", "", "逐笔 CSV 输出路径")
 		jsonOut    = flag.Bool("json", false, "结果以 JSON 打到 stdout（替代文本报告）")
@@ -118,7 +155,7 @@ func Main() {
 	}
 
 	o := &opts{strategy: *stratN, paramS: *paramS, startS: *startS, endS: *endS,
-		equity: *equity, risk: *risk, maxLots: *maxLots, marginCap: *marginCap,
+		equity: *equity, risk: *risk, maxLots: *maxLots, marginCap: *marginCap, tag: *tag,
 		flatBefore: *flatBef, tf: *tf, feeMult: *feeMult,
 		verbose: *verbose, bars: map[string][]moon.Bar{},
 		tdURL: *tdURL, tdUser: *tdUser, tdPass: *tdPass,
@@ -163,20 +200,27 @@ func Main() {
 		if err := writeCSV(*outCSV, res.Trades); err != nil {
 			fatalf("写 CSV 失败：%v", err)
 		}
-		fmt.Printf("\n逐笔已写入 %s（%d 条腿）\n", *outCSV, len(res.Trades))
+		fmt.Fprintf(os.Stderr, "逐笔已写入 %s（%d 条腿）\n", *outCSV, len(res.Trades))
 	}
 }
 
 // feed 按品种返回并缓存 TDengine tick 源，供「tick 合成 bar」与「tick 撮合」共用同一个实例。
-func (o *opts) feed(symbol string, spec moon.Spec) (*moon.TDFeed, error) {
-	if f, ok := o.feeds[symbol]; ok {
+// feed 按 (品种, 乘数) 缓存数据源。
+//
+// ★ 乘数必须取 Effective(contract) 的值：-spec 的合约规则可以覆盖 Mult，
+// 而 TDFeed 用它把 CTP 的每吨报价换算成每手名义价。用基础 spec 的乘数会让
+// tick/bar 的价格量纲与引擎算 PnL、止损距离、手数时用的量纲不一致。
+// 不同合约乘数不同，所以缓存键必须带上乘数，不能只按品种。
+func (o *opts) feed(symbol string, eff moon.Spec) (*moon.TDFeed, error) {
+	key := fmt.Sprintf("%s:%g", symbol, eff.Mult)
+	if f, ok := o.feeds[key]; ok {
 		return f, nil
 	}
-	f, err := moon.NewTDFeed(o.tdURL, o.tdUser, o.tdPass, strings.ToLower(symbol), spec.Mult)
+	f, err := moon.NewTDFeed(o.tdURL, o.tdUser, o.tdPass, strings.ToLower(symbol), eff.Mult)
 	if err != nil {
 		return nil, err
 	}
-	o.feeds[symbol] = f
+	o.feeds[key] = f
 	return f, nil
 }
 
@@ -200,11 +244,19 @@ func (o *opts) runOne(symbol string) (*moon.Result, moon.Config, error) {
 		return nil, cfg, fmt.Errorf("策略 Init 失败：%w", err)
 	}
 
+	// ★ 合成 bar 与撮合必须用**同一个**生效规格（乘数一致）。
+	// -spec 的规则可以按合约覆盖 Mult，TDFeed 用它把 CTP 的每吨报价换成
+	// 每手名义价。若合成 bar 用覆盖后的乘数、撮合 tick 用基础乘数，
+	// 两边的价格就相差一个乘数倍，入场价、止损距离、PnL 全错。
+	eff := spec.Effective(o.contract)
+
 	// 唯一数据来源：TDengine 里 ctpmonitor 采集的 tick，现合成 bar。
 	// bar 一律由 tick 现合成，与撮合共用同一批原始数据。
-	bars, ok := o.bars[symbol]
+	// 缓存键带乘数（见 opts.bars 注释）：同品种不同合约乘数不同时不能混用。
+	barsKey := fmt.Sprintf("%s:%g", symbol, eff.Mult)
+	bars, ok := o.bars[barsKey]
 	if !ok {
-		fd, err := o.feed(symbol, spec)
+		fd, err := o.feed(symbol, eff)
 		if err != nil {
 			return nil, cfg, fmt.Errorf("tick 源不可用：%w", err)
 		}
@@ -212,27 +264,30 @@ func (o *opts) runOne(symbol string) (*moon.Result, moon.Config, error) {
 		if err != nil {
 			return nil, cfg, fmt.Errorf("tick 合成 bar 失败：%w", err)
 		}
-		_ = fromCache
+		o.barFromCache = fromCache
 		if len(raw) == 0 {
 			return nil, cfg, fmt.Errorf("区间内 tick 合成不出 bar")
 		}
 		bars = raw
-		o.bars[symbol] = bars
+		o.bars[barsKey] = bars
 	}
 
 	cfg = moon.Config{
-		Spec: spec, Bars: bars, InitEquity: o.equity,
+		Spec: eff, Bars: bars, InitEquity: o.equity,
 		RiskMoney: o.risk, MaxLots: o.maxLots, MarginCapPct: o.marginCap,
 		FeeMult: o.feeMult, FlatBefore: o.flatBefore,
 		TargetFrac: params.F("tpFrac"),
-		Verbose:    o.verbose, Tag: o.strategy, Contract: o.contract,
+		Verbose:    o.verbose, Tag: resolveTag(o.tag, o.strategy, params, o, symbol, eff), Contract: o.contract,
+		// 区间起止：首根 bar 之前与末根 bar 窗口之后的行情也进入引擎，
+		// 结束强平按区间内最后一笔行情价成交，而不是较早的末根收盘。
+		From: o.startTs, To: o.endTs,
 	}
 	if cfg.TargetFrac <= 0 {
 		cfg.TargetFrac = 1
 	}
 	// 成交一律由 tick 判定：把同一个 tick 源挂给引擎，入场用首笔盘口、
 	// 出场逐 tick 判穿价。没有 tick 的时段由引擎回落到 bar 级兜底。
-	feed, err := o.feed(symbol, spec)
+	feed, err := o.feed(symbol, eff)
 	if err != nil {
 		return nil, cfg, fmt.Errorf("tick 源不可用：%w", err)
 	}
@@ -248,6 +303,11 @@ func (o *opts) runOne(symbol string) (*moon.Result, moon.Config, error) {
 func report(o *opts, symbol string, cfg moon.Config, res *moon.Result) {
 	fmt.Printf("== %s / %s  %s → %s  tf=%dm  fee×%.2f  成交=次根首笔tick盘口 ==\n",
 		o.strategy, symbol, o.startS, o.endS, o.tf, o.feeMult)
+	barSrc := "tick 现合成"
+	if o.barFromCache {
+		barSrc = "本地缓存命中"
+	}
+	fmt.Printf("bar 数据   %s（缓存目录：%s）\n", barSrc, o.cacheDir)
 	fmt.Printf("bars=%d  腿=%d  回合=%d  被拒开仓=%d\n",
 		res.Bars, len(res.Trades), len(moon.RS(res.Trades)), res.Rejected)
 
@@ -305,14 +365,16 @@ func writeCSV(path string, trades []moon.Trade) error {
 	}
 	defer f.Close()
 	w := csv.NewWriter(f)
-	defer w.Flush()
-	hdr := []string{"tag", "symbol", "seq", "dir", "entryTs", "exitTs", "entryPx", "exitPx", "lots", "stopPx", "risk", "r", "fees", "reason"}
+	// openId 必须导出：一笔开仓可能对应多条平仓腿（半仓止盈 + 止损），
+	// 下游要按 (tag, openId) 合并回同一个回合；也只有它能区分
+	// 「同一秒、同方向的独立开仓」——那种情况下 entryTs 和 dir 完全一样。
+	hdr := []string{"tag", "openId", "symbol", "seq", "dir", "entryTs", "exitTs", "entryPx", "exitPx", "lots", "stopPx", "risk", "r", "fees", "reason"}
 	if err := w.Write(hdr); err != nil {
 		return err
 	}
 	for _, t := range trades {
 		rec := []string{
-			t.Tag, t.Symbol, fmt.Sprint(t.Seq), fmt.Sprint(int(t.Dir)),
+			t.Tag, fmt.Sprint(t.OpenID), t.Symbol, fmt.Sprint(t.Seq), fmt.Sprint(int(t.Dir)),
 			fmt.Sprint(t.EntryTs), fmt.Sprint(t.ExitTs),
 			fmt.Sprintf("%.4f", t.EntryPx), fmt.Sprintf("%.4f", t.ExitPx),
 			fmt.Sprintf("%.4f", t.Lots), fmt.Sprintf("%.4f", t.StopPx),
@@ -322,6 +384,9 @@ func writeCSV(path string, trades []moon.Trade) error {
 			return err
 		}
 	}
+	// 必须先 Flush 再查 Error：defer 的 Flush 在 return 之后才跑，
+	// 缓冲区刷盘失败的错误就再也传不出来了，调用方会以为写成功了。
+	w.Flush()
 	return w.Error()
 }
 

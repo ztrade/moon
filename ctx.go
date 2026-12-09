@@ -20,6 +20,8 @@ type Context interface {
 	Tick() *Tick
 
 	// Now 当前 bar 的开始时间（unix 秒）。
+	// 空窗 tick（稀疏 bar 之间没有合成出 bar 的行情）没有对应的 bar，
+	// 返回该 tick 所属空窗窗口的起点——恒不晚于当前行情时刻。
 	Now() int64
 
 	// Position 当前持仓（聚合净头寸）。

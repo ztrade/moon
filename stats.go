@@ -1,6 +1,7 @@
 package moon
 
 import (
+	"fmt"
 	"math"
 	"sort"
 )
@@ -99,17 +100,34 @@ func NetPerRisk(trades []Trade) float64 {
 }
 
 func rsWith(trades []Trade) []float64 {
+	// 归组键 = (Tag, OpenID)；OpenID 为 0 的旧数据回退到 (Tag, EntryTs, Dir)。
+	//
+	// 为什么用 Tag 而不是「运行的唯一编号」：
+	//   回测必须**可重复**——相同输入跑两次，Trade 记录要逐字段一致。
+	//   用 time.Now() 之类的运行标识会让结果不可复现，也无法并发比较。
+	//   Tag 是调用方为「臂」设置的标签（多臂参数扫描时每个臂一个），
+	//   相同输入自然产生相同 Tag ⇒ 可复现；不同臂靠 Tag 天然区分。
+	//
+	// ★ 用法约束：合并多个臂的 Trades 做统计时，**每个臂必须设不同的 Tag**，
+	//   否则同一个 Tag 内 OpenID 会从 1 重新计数，不同臂的同号仓会被合并。
 	type key struct {
-		ts  int64
-		dir Dir
+		tag  string
+		kind int8 // 1 = 按 OpenID；0 = 旧数据按 (EntryTs, Dir)
+		a, b int64
+	}
+	keyOf := func(t Trade) key {
+		if t.OpenID > 0 {
+			return key{tag: t.Tag, kind: 1, a: t.OpenID}
+		}
+		return key{tag: t.Tag, kind: 0, a: t.EntryTs, b: int64(t.Dir)}
 	}
 	total := map[key]float64{}
 	for _, t := range trades {
-		total[key{t.EntryTs, t.Dir}] += t.Lots
+		total[keyOf(t)] += t.Lots
 	}
 	agg := map[key]float64{}
 	for _, t := range trades {
-		k := key{t.EntryTs, t.Dir}
+		k := keyOf(t)
 		w := 1.0
 		if total[k] > 0 {
 			w = t.Lots / total[k]
@@ -130,18 +148,42 @@ func SplitHalf(trades []Trade) (Stats, Stats) {
 	if len(trades) == 0 {
 		return Stats{}, Stats{}
 	}
-	ts := make([]int64, 0, len(trades))
-	for _, t := range trades {
-		ts = append(ts, t.EntryTs)
+	// ★ 按**回合**切半，不能按腿切：部分平仓会让一个回合产生多条共享 OpenID 的腿，
+	// 按腿数切片时切点可能落在这个回合内部，同一笔交易被同时计入前后两半。
+	type round struct {
+		key  string
+		ts   int64
+		legs []Trade
 	}
-	sort.Slice(ts, func(i, j int) bool { return ts[i] < ts[j] })
-	mid := ts[len(ts)/2]
-	var a, b []Trade
+	var order []*round
+	idx := map[string]*round{}
 	for _, t := range trades {
-		if t.EntryTs <= mid {
-			a = append(a, t)
+		// OpenID=0 的旧数据没有笔标识，退化成 (EntryTs, Dir) 归组——
+		// 与 RS 的旧数据口径一致。缺了 EntryTs 会把同 Tag 同方向的所有旧记录
+		// 并成一个回合，前后半的交易数与稳定性指标都失真。
+		k := fmt.Sprintf("%s|%d|%d", t.Tag, t.EntryTs, t.Dir)
+		if t.OpenID > 0 {
+			k = fmt.Sprintf("%s|%d", t.Tag, t.OpenID)
+		}
+		r, ok := idx[k]
+		if !ok {
+			r = &round{key: k, ts: t.EntryTs}
+			idx[k] = r
+			order = append(order, r)
+		}
+		if t.EntryTs < r.ts {
+			r.ts = t.EntryTs
+		}
+		r.legs = append(r.legs, t)
+	}
+	sort.SliceStable(order, func(i, j int) bool { return order[i].ts < order[j].ts })
+	mid := len(order) / 2
+	var a, b []Trade
+	for i, r := range order {
+		if i < mid {
+			a = append(a, r.legs...)
 		} else {
-			b = append(b, t)
+			b = append(b, r.legs...)
 		}
 	}
 	return CalcStats(RS(a)), CalcStats(RS(b))

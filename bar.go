@@ -13,12 +13,19 @@ package moon
 
 // Bar 一根**已收盘**的 K 线。Start 是 bar 开始时间（unix 秒，CST）。
 type Bar struct {
-	Start  int64
-	Open   float64
-	High   float64
-	Low    float64
-	Close  float64
-	Volume float64
+	Start int64
+	// TradingDay 该 bar 所属的**交易所交易日**（YYYYMMDD），来自 tick 的 CTP 字段。
+	// 0 表示未知（无 tick 来源），调用方回退到 TradingDay(Start) 的自然日推算。
+	//
+	// ★ 必须用交易所交易日而不是自然日：周五夜盘属于下周一，节前夜盘属于节后
+	// 第一个交易日。按自然日 +1 天会把周五夜盘算成周六，既判错平今/平昨手续费，
+	// 也把「周五夜盘 + 周一日盘」拆成两个统计日，污染日收益与夏普。
+	TradingDay int
+	Open       float64
+	High       float64
+	Low        float64
+	Close      float64
+	Volume     float64
 }
 
 // Spec 品种静态元数据。
@@ -44,6 +51,10 @@ type Spec struct {
 }
 
 // MarginPerLot 一手占用的保证金（元）。
+//
+// ★ 这里**不乘 Mult**：引擎内部的价格一律是「每手名义价」——TDFeed 读库时
+// 已经把 CTP 的每吨报价乘过 Mult（`tick_td.go`），合成 bar 与成交价都沿用这个
+// 口径。再乘一次就是乘两遍，保证金会虚高 Mult 倍（ap 直接 10 倍，一手都开不出来）。
 func (s Spec) MarginPerLot(price float64) float64 {
 	return price * s.MarginRate / 100.0
 }

@@ -22,6 +22,7 @@ type Report struct {
 	End      string  `json:"end"`
 	TF       int     `json:"tf"`
 	FeeMult  float64 `json:"fee_mult"`
+	BarCache bool    `json:"bar_from_cache"` // bar 是否命中本地缓存（false=由 tick 现合成）
 
 	Bars     int `json:"bars"`
 	Legs     int `json:"legs"`     // 成交明细条数（半仓止盈会产生多条腿）
@@ -109,7 +110,8 @@ func buildReport(o *opts, symbol string, res *moon.Result) Report {
 	return Report{
 		Strategy: o.strategy, Symbol: symbol,
 		Start: o.startS, End: o.endS, TF: o.tf, FeeMult: o.feeMult,
-		Bars: res.Bars, Legs: len(res.Trades), Rounds: st.N, Rejected: res.Rejected,
+		BarCache: o.barFromCache,
+		Bars:     res.Bars, Legs: len(res.Trades), Rounds: st.N, Rejected: res.Rejected,
 		R:   RStats{N: st.N, Mean: st.MeanR, Median: st.MedianR, Win: st.WinRate, T: st.TStat, Sum: st.SumR},
 		Net: moon.NetPerRisk(res.Trades),
 		Half: HalfR{

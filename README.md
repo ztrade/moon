@@ -110,14 +110,11 @@ func (s *MyStrat) OnTick(c moon.Context) {
 func (s *MyStrat) OnBar(c moon.Context) {
     // 只用 bar 的策略在这里决策，OnTick 写空方法即可
 }
-
-// 可选：声明不需要逐 tick 回调，引擎会跳过整段 tick 循环（纯 bar 策略用它省开销）
-func (s *MyStrat) NeedTick() bool { return false }
 ```
 
 同一根 bar 内先逐 tick 调 `OnTick`，收盘后调 `OnBar`。
 `OnTick` 里下的单由**下一个 tick** 成交（不能当笔成交，那等于作弊）。
-`NeedTick()` 只是性能声明，不影响功能——不实现时默认会逐 tick 回调。
+纯 bar 策略把 `OnTick` 写成空方法即可；引擎每笔行情都会回调，不做跳过优化。
 
 策略与框架在同一个编译单元内，**可以被 `go test` 直接引用**——这是不用 Go 插件（`.so`）换来的最大好处：
 单测、类型检查、mock Context 都可用，而重编译只要 <1 秒。

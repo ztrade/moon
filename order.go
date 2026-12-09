@@ -1,7 +1,5 @@
 package moon
 
-import "math"
-
 // Dir 方向。
 type Dir int
 
@@ -84,6 +82,10 @@ const maxPendingOrders = 16
 // 不管策略在哪个回调里下单，委托都是这一个结构、一个队列。
 type order struct {
 	id int64 // 委托 ID（撤单用）
+	// total 用于**部分成交**：首次撮合锁定计划手数 total，
+	// 之后每笔行情继续吃并递减 total，直到吃完。限价单在限价范围内吃不到的
+	// 手数会一直挂在队列里等，而不是像早期那样成交 1 手就把剩下的丢掉。
+	total float64
 
 	kind   orderKind
 	dir    Dir
@@ -92,32 +94,23 @@ type order struct {
 	stop   float64
 	target float64
 	frac   float64 // 平仓比例（kind=ordClose 时用）
-	ts     int64   // 下单时刻
 }
 
 // fillPrice 按订单类型算这一跳的成交价。ok=false 表示没成交（限价单没到价）。
 //
 // lots 只对市价单有意义（要按量逐档吃）。限价单不看量——它成交的前提是
 // 「价格到了」，此时盘口必然有对应的对手单。
-func fillPrice(o *order, t Tick, lots float64) (px float64, ok bool) {
-	if o.typ == ordLimit {
-		if o.dir == Long {
-			if t.Last > o.limit {
-				return 0, false
-			}
-			return math.Min(o.limit, t.Last), true
-		}
-		if t.Last < o.limit {
-			return 0, false
-		}
-		return math.Max(o.limit, t.Last), true
-	}
-	// 市价单：吃对手方盘口
-	if lots <= 0 {
-		return t.Last, true
-	}
+// limitTouchable 限价是否已经可以成交：看**对手盘**而不是最新价。
+// 买限价 99 时若卖一还挂在 100，即使最新价跌到 98 也买不到。
+func limitTouchable(o *order, t Tick) bool {
 	if o.dir == Long {
-		return t.FillBuy(lots), true
+		if ask := t.Asks[0].Px; ask > 0 {
+			return ask <= o.limit
+		}
+		return t.Last <= o.limit
 	}
-	return t.FillSell(lots), true
+	if bid := t.Bids[0].Px; bid > 0 {
+		return bid >= o.limit
+	}
+	return t.Last >= o.limit
 }

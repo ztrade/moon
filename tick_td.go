@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
@@ -94,6 +95,10 @@ func utcISO(sec int64) string {
 }
 
 // Ticks 实现 TickFeed。
+//
+// 引擎**逐 bar**调用 Ticks，同一天会被连续调几十次（1m bar 一天 48 次）。
+// 当天行情是升序切片，逐次全量扫描等于每根 bar 都翻一遍整天缓存，
+// 白白多做几十倍比较；这里用二分定位区间起点，只拷贝真正落在 [from, to) 的行情。
 func (f *TDFeed) Ticks(from, to int64) ([]Tick, error) {
 	if to <= from {
 		return nil, nil
@@ -104,13 +109,23 @@ func (f *TDFeed) Ticks(from, to int64) ([]Tick, error) {
 		if err != nil {
 			return nil, err
 		}
-		for _, t := range ts {
-			if int64(t.Ts) >= from && int64(t.Ts) < to {
-				out = append(out, t)
-			}
-		}
+		out = append(out, tickRange(ts, from, to)...)
 	}
 	return out, nil
+}
+
+// tickRange 从按时间升序的 tick 切片里取出 [from, to) 的行情。
+// 时间比较用 int64 截断（Ts 是含毫秒的秒数），与历史上全量过滤的口径一致。
+func tickRange(ts []Tick, from, to int64) []Tick {
+	lo := sort.Search(len(ts), func(i int) bool { return int64(ts[i].Ts) >= from })
+	out := make([]Tick, 0, 8)
+	for i := lo; i < len(ts); i++ {
+		if int64(ts[i].Ts) >= to {
+			break
+		}
+		out = append(out, ts[i])
+	}
+	return out
 }
 
 func (f *TDFeed) loadDay(day int64) ([]Tick, error) {

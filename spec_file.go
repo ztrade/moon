@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 )
 
 // SpecFile 是品种元数据的外部文件格式。
@@ -50,11 +51,23 @@ func LoadSpecFile(path string) ([]string, error) {
 	if len(f.Specs) == 0 {
 		return nil, fmt.Errorf("%s: specs 为空", path)
 	}
+	// 先全部校验，通过后再统一注册。
+	// 边校验边 Register 会在中途失败时留下「半个配置文件生效」的全局状态——
+	// 而全局规格表是进程级的，后面的回测会静默用上不该生效的规格。
 	codes := make([]string, 0, len(f.Specs))
+	codeSeen := map[string]bool{}
 	for _, s := range f.Specs {
 		if err := s.Validate(); err != nil {
 			return nil, fmt.Errorf("%s: %w", path, err)
 		}
+		// 同一品种代码出现两次时，后者会静默覆盖前者——最终配置取决于文件顺序。
+		k := strings.ToLower(s.Code)
+		if codeSeen[k] {
+			return nil, fmt.Errorf("%s: 品种代码 %q 重复出现", path, s.Code)
+		}
+		codeSeen[k] = true
+	}
+	for _, s := range f.Specs {
 		RegisterSpec(s)
 		codes = append(codes, s.Code)
 	}
@@ -75,6 +88,13 @@ func (s Spec) Validate() error {
 	if s.MarginRate <= 0 {
 		return fmt.Errorf("%s: marginRate 必须 > 0（当前 %.4f）", s.Code, s.MarginRate)
 	}
+	// 费率可以为 0（表示免费），但**不能为负**：负值在 fee() 里会变成
+	// 手续费返还，反向增加现金，回测照样跑完、结果凭空变好。
+	// 规则覆盖值（ValidateRules）早已拒绝负费率，基础规格这边漏了同样的检查。
+	if s.FeeOpen < 0 || s.FeeClose < 0 || s.FeeToday < 0 {
+		return fmt.Errorf("%s: 费率不能为负（open=%.4f close=%.4f today=%.4f）",
+			s.Code, s.FeeOpen, s.FeeClose, s.FeeToday)
+	}
 	// 三个费率允许为 0（表示免费），但不能全为 0——大概率是漏填。
 	if s.FeeOpen == 0 && s.FeeClose == 0 && s.FeeToday == 0 {
 		return fmt.Errorf("%s: 三个费率全为 0，若是真免费请显式说明，否则是漏填", s.Code)
@@ -82,7 +102,7 @@ func (s Spec) Validate() error {
 	if s.NightEnd != 0 && (s.NightEnd < 100 || s.NightEnd > 2400) {
 		return fmt.Errorf("%s: nightEnd 应为 HHMM（如 2300），当前 %d", s.Code, s.NightEnd)
 	}
-	return nil
+	return s.ValidateRules()
 }
 
 // DumpSpecs 把已注册的品种导出成 JSON（含内置表），用于生成初始配置文件。

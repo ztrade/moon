@@ -50,16 +50,43 @@ func (t Tick) FillSell(lots float64) float64 {
 }
 
 // eatBook 按档位吃单。levels 是**对手方**的挂单（买入看卖档、卖出看买档）。
+// bookUse 记录「某一笔行情上已经被吃掉多少挂单量」。
+//
+// 同一 tick 里可能有多张委托（加仓、反手），它们共享同一份盘口——
+// 不扣减就会让第二张单按完整的卖盘量成交，把可成交量凭空放大一倍。
+type bookUse struct {
+	ask [5]float64 // 卖盘各档已吃掉的量
+	bid [5]float64 // 买盘各档已吃掉的量
+}
+
 func eatBook(levels []Level, lots float64, fallback float64) float64 {
+	return eatBookUse(levels, lots, fallback, nil)
+}
+
+// eatBookUse 同 eatBook，但按 used 记录扣减已被本 tick 其它委托吃掉的量。
+func eatBookUse(levels []Level, lots float64, fallback float64, used *[5]float64) float64 {
 	remain := lots
 	sum := 0.0
 	lastPx := 0.0
-	for _, lv := range levels {
+	for i, lv := range levels {
 		if lv.Px <= 0 || lv.Vol <= 0 {
 			continue
 		}
+		// ★ 先记价格再判量：档位被本 tick 前序委托吃光时，仍要用它的价
+		// 作为「继续往下吃」的参考。否则所有档耗尽会退回 fallback（Last），
+		// 而 Last 通常在买卖之间——给后续单一个比可见盘口更有利的成交价。
 		lastPx = lv.Px
-		take := math.Min(remain, lv.Vol)
+		avail := lv.Vol
+		if used != nil && i < len(used) {
+			avail -= used[i]
+			if avail <= 0 {
+				continue
+			}
+		}
+		take := math.Min(remain, avail)
+		if used != nil && i < len(used) {
+			used[i] += take
+		}
 		sum += take * lv.Px
 		remain -= take
 		if remain <= 1e-9 {
@@ -76,10 +103,55 @@ func eatBook(levels []Level, lots float64, fallback float64) float64 {
 
 // TickFeed 按时间区间提供 tick。
 //
-// 引擎只在**有持仓或有在途委托**时调用它，空仓时段直接跳过——这是让 tick 级
-// 回测能跑完几年数据的关键：单品种四年约 1800 万条 tick，全载入内存不现实，
-// 而日内策略的持仓时段只占全时段的 20%~40%。
+// 引擎对**每根 bar 的窗口**以及**稀疏 bar 之间的空窗**各调用一次 Ticks——
+// OnTick 是逐笔行情回调，撮合又是 tick 级，任何一段行情都不能跳过。
+// 能跑完几年数据的关键不在「少调」，而在**调用方按需加载 + 缓存**：
+// TDFeed 一天只查一次库，之后按区间过滤；引擎侧同一根 bar 只向数据源要一次。
 type TickFeed interface {
 	// Ticks 返回 [from, to) 内按时间升序的 tick。
+	// 区间可能覆盖多天；实现方应避免对同一批数据反复全量扫描/拉取。
 	Ticks(from, to int64) ([]Tick, error)
+}
+
+// eatLimitBook 限价单逐档吃：只吃价格还在限价内的档位，返回加权均价与实际成交量。
+//
+// 与市价单的区别：市价单可以「继续吃更深的档」（按最后一档价补足），
+// 限价单不能——超出限价的档位不该成交，那部分手数只能等。
+func eatLimitBook(o *order, t Tick, lots float64, use *bookUse) (px, filled float64, ok bool) {
+	levels := t.Asks[:]
+	used := &use.ask
+	if o.dir == Short {
+		levels = t.Bids[:]
+		used = &use.bid
+	}
+	remain := lots
+	sum := 0.0
+	for i, lv := range levels {
+		if lv.Px <= 0 || lv.Vol <= 0 {
+			continue
+		}
+		// 超出限价的档位及更深档一律不碰
+		if o.dir == Long && lv.Px > o.limit {
+			break
+		}
+		if o.dir == Short && lv.Px < o.limit {
+			break
+		}
+		avail := lv.Vol - used[i]
+		if avail <= 0 {
+			continue
+		}
+		take := math.Min(remain, avail)
+		used[i] += take
+		sum += take * lv.Px
+		remain -= take
+		if remain <= 1e-9 {
+			break
+		}
+	}
+	filled = lots - remain
+	if filled < 1e-9 {
+		return 0, 0, false
+	}
+	return sum / filled, filled, true
 }

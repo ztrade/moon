@@ -16,12 +16,17 @@ func toMin(hhmm int) int { return (hhmm/100)*60 + hhmm%100 }
 
 // TradingDay 返回 ts 所属的**交易日**，格式 YYYYMMDD。
 //
-// 规则：>= 18:00 的夜盘归入下一交易日（周五夜盘归下周一由数据本身保证——
-// 夜盘只有一个晚上，加一天即可；跨月用 time 加法而不是整数加 100，避免
-// 20260131+100=20260231 这种错误）。
+// 规则：>= 18:00 的夜盘归入下一交易日。若下一自然日是周末，再顺延到周一——
+// tick 缺 TradingDay 字段时（盘口缺失/第三方数据源）才走这条回退路径，
+// 周五夜盘若归到周六，平今/平昨与日收益统计都会错。
+// 节假日无法从时间本身推出，回退路径不处理（正常 CTP 数据带 TradingDay，不受影响）。
+// 跨月用 time 加法而不是整数加 100，避免 20260131+100=20260231 这种错误。
 func TradingDay(ts int64) int {
 	t := time.Unix(ts, 0).In(cst)
 	if t.Hour() >= 18 {
+		t = t.AddDate(0, 0, 1)
+	}
+	for t.Weekday() == time.Saturday || t.Weekday() == time.Sunday {
 		t = t.AddDate(0, 0, 1)
 	}
 	return t.Year()*10000 + int(t.Month())*100 + t.Day()

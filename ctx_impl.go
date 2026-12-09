@@ -11,29 +11,62 @@ type ctxImpl struct {
 	k int
 	// tick 仅在 OnTick 回调内非空；OnBar 时为 nil。
 	tick *Tick
+	// bar 为 true 表示在 OnBar 回调里：第 k 根已收盘，History 可以包含它。
+	bar bool
+	// now 空窗 tick 的回调时点（该 tick 所属空窗窗口的起点）；0 = 回落 bars[k].Start。
+	// 空窗 tick 的 k 指向**下一根** bar（History 右端 = k-1），若 Now 直接读
+	// bars[k].Start 会得到晚于当前行情的未来时间。
+	now int64
 }
 
 // Tick 实现 Context。
 func (c *ctxImpl) Tick() *Tick { return c.tick }
 
+// History 最近 n 根**已收盘**的 bar。
+//
+// ★ as-of 的关键：OnTick 阶段第 k 根还在形成中，它的 High/Low/Close 是
+// 「整根 bar 的最终值」——直接暴露就是未来函数。所以 OnTick 里右端收到 k-1，
+// 只有 OnBar 才能看到第 k 根。
 func (c *ctxImpl) History(n int) []Bar {
 	if n <= 0 {
 		return nil
 	}
-	lo := c.k - n + 1
+	hi := c.k
+	if !c.bar {
+		hi = c.k - 1
+	}
+	if hi < 0 {
+		return nil
+	}
+	lo := hi - n + 1
 	if lo < 0 {
 		lo = 0
 	}
-	out := make([]Bar, c.k-lo+1)
-	copy(out, c.e.cfg.Bars[lo:c.k+1])
+	out := make([]Bar, hi-lo+1)
+	copy(out, c.e.cfg.Bars[lo:hi+1])
 	return out
 }
 
-func (c *ctxImpl) Now() int64 { return c.e.cfg.Bars[c.k].Start }
+func (c *ctxImpl) Now() int64 {
+	if c.now > 0 {
+		return c.now
+	}
+	return c.e.cfg.Bars[c.k].Start
+}
 
 func (c *ctxImpl) Position() Position { return c.e.pos }
 
-func (c *ctxImpl) Equity() float64 { return c.e.markEquity(c.k) }
+// Equity 当前权益。
+//
+// ★ tick 阶段必须用这笔行情的成交价估值：markEquity 用的是第 k 根 bar 的
+// Close，而 bar 还没收盘——策略从权益反推就能读到未来价（未实现盈亏直接
+// 暴露收盘价）。OnBar 阶段 bar 已收盘，才可以用 Close。
+func (c *ctxImpl) Equity() float64 {
+	if c.tick != nil {
+		return c.e.equityAt(c.tick.Last)
+	}
+	return c.e.markEquity(c.k)
+}
 
 // submit 把委托放进队列。所有下单都走这里，校验只有一份。
 //
@@ -44,10 +77,17 @@ func (c *ctxImpl) submit(o *order) (int64, error) {
 		if o.stop <= 0 {
 			return 0, fmt.Errorf("moon: stop required (need it to size the position)")
 		}
-		// 方向校验用当前可见的最新价（tick 阶段用 tick.Last）
-		px := c.e.cfg.Bars[c.k].Close
+		// 方向校验用当前可见的最新价（tick 阶段用 tick.Last）。
+		// ★ 尾段行情的 k 是 len(Bars)（没有对应 bar），必须只在 OnBar（tick==nil）
+		// 时才读 Bars[c.k]，否则越界。
+		var px float64
 		if c.tick != nil {
 			px = c.tick.Last
+		} else {
+			px = c.e.cfg.Bars[c.k].Close
+		}
+		if o.typ == ordLimit {
+			px = o.limit // 限价单按委托价校验：成交价最多是它，止损必须相对它合理
 		}
 		if o.dir == Long && o.stop >= px {
 			return 0, fmt.Errorf("moon: long stop %.4f must be below price %.4f", o.stop, px)
@@ -55,11 +95,15 @@ func (c *ctxImpl) submit(o *order) (int64, error) {
 		if o.dir == Short && o.stop <= px {
 			return 0, fmt.Errorf("moon: short stop %.4f must be above price %.4f", o.stop, px)
 		}
+		// 止盈方向同样要校验：多头止盈必须高于参考价、空头必须低于。
+		// 写反了会在下一笔行情立刻"命中止盈"，按错误价格平仓。
+		if o.target > 0 && ((o.dir == Long && o.target <= px) || (o.dir == Short && o.target >= px)) {
+			return 0, fmt.Errorf("moon: target %.4f on wrong side of price %.4f", o.target, px)
+		}
 	}
 	if len(c.e.pend) >= maxPendingOrders {
 		return 0, fmt.Errorf("moon: 待成交委托超过 %d 张", maxPendingOrders)
 	}
-	o.ts = c.Now()
 	c.e.nextOrdID++
 	o.id = c.e.nextOrdID
 	c.e.pend = append(c.e.pend, o)
@@ -114,17 +158,17 @@ func (c *ctxImpl) ExitAll() (int64, error) {
 	return c.submit(&order{kind: ordClose, typ: ordMarket, frac: 1})
 }
 
-// SetStops 调整所有持仓的止损/止盈（多笔时统一设置）。
+// SetStops 设置所有持仓的止损/止盈（多笔时统一设置）。
+//
+// ★ 传 0 就是**取消**该项，不是「保持不变」——这是接口约定。
+// 早期实现写成 `if stop > 0 { ... }`，传 0 什么也不做，策略想移除止损位
+// 时静默无效，回测仍按旧止损出场，与策略意图不符。
 func (c *ctxImpl) SetStops(stop, target float64) {
 	for _, dir := range []int{1, -1} {
 		s := c.e.book.slice(dir)
 		for i := range *s {
-			if stop > 0 {
-				(*s)[i].stop = stop
-			}
-			if target > 0 {
-				(*s)[i].target = target
-			}
+			(*s)[i].stop = stop
+			(*s)[i].target = target
 		}
 	}
 }

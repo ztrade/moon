@@ -61,8 +61,8 @@ func TestLimitOrderFillsAtBetterPrice(t *testing.T) {
 	if len(res.Trades) == 0 {
 		t.Fatal("价格已到 98，限价买单应成交")
 	}
-	if got := res.Trades[0].EntryPx; math.Abs(got-98) > 1e-9 {
-		t.Errorf("应以更优价 98 成交，得 %.4f", got)
+	if got := res.Trades[0].EntryPx; math.Abs(got-98.5) > 1e-9 {
+		t.Errorf("应吃卖一 98.5 成交（不是最新价 98：卖一挂在 98.5 时按 98 成交是不存在的），得 %.4f", got)
 	}
 }
 
