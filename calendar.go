@@ -1,0 +1,80 @@
+package moon
+
+import "time"
+
+// cst 是北京时间时区。国内期货的所有时段判断都以它为准。
+var cst = time.FixedZone("CST", 8*3600)
+
+// hhmm 把 unix 秒转成 HHMM 整数（如 1430）。
+func hhmm(ts int64) int {
+	t := time.Unix(ts, 0).In(cst)
+	return t.Hour()*100 + t.Minute()
+}
+
+// toMin 把 HHMM 转成当日起始的分钟数。
+func toMin(hhmm int) int { return (hhmm/100)*60 + hhmm%100 }
+
+// TradingDay 返回 ts 所属的**交易日**，格式 YYYYMMDD。
+//
+// 规则：>= 18:00 的夜盘归入下一交易日（周五夜盘归下周一由数据本身保证——
+// 夜盘只有一个晚上，加一天即可；跨月用 time 加法而不是整数加 100，避免
+// 20260131+100=20260231 这种错误）。
+func TradingDay(ts int64) int {
+	t := time.Unix(ts, 0).In(cst)
+	if t.Hour() >= 18 {
+		t = t.AddDate(0, 0, 1)
+	}
+	return t.Year()*10000 + int(t.Month())*100 + t.Day()
+}
+
+// inWindow 判断 ts 是否落在 [lo, hi) 的 HHMM 窗口内，支持跨零点（如 2230→2300 或 2330→0100）。
+func inWindow(ts int64, lo, hi int) bool {
+	m := toMin(hhmm(ts))
+	a, b := toMin(lo), toMin(hi)
+	if a <= b {
+		return m >= a && m < b
+	}
+	return m >= a || m < b
+}
+
+// FlatWindow 判断 ts 是否处于「时段结束前必须平仓」的窗口。
+//
+// 日盘：结束前 flatBefore 分钟起，到 DayEnd（含端点，避免收市那一根还能开仓）。
+// 夜盘：结束前 flatBefore 分钟起，到 NightEnd。
+// 跨零点的夜盘（01:00 / 02:30）用分钟数补齐 1440 后再比较。
+func FlatWindow(ts int64, spec Spec, flatBefore int) bool {
+	if flatBefore <= 0 {
+		flatBefore = 0
+	}
+	m := toMin(hhmm(ts))
+	dayEnd := spec.DayEnd
+	if dayEnd == 0 {
+		dayEnd = 1500
+	}
+	// 日盘 08:00-16:00 之间
+	if m >= 480 && m <= toMin(dayEnd)+1 {
+		return m >= toMin(dayEnd)-flatBefore && m <= toMin(dayEnd)
+	}
+	if spec.NightEnd == 0 {
+		return false
+	}
+	// 夜盘：20:00 起或凌晨
+	if m >= 1200 || m < 400 {
+		cur := m
+		if cur < 480 {
+			cur += 1440
+		}
+		end := toMin(spec.NightEnd)
+		if end < 480 {
+			end += 1440
+		}
+		return cur >= end-flatBefore && cur <= end
+	}
+	return false
+}
+
+// OpenBlackout 判断 ts 是否处于「开盘前 5 分钟不许开新仓」的窗口：
+// 09:00–09:05 / 13:30–13:35 / 21:00–21:05。
+func OpenBlackout(ts int64) bool {
+	return inWindow(ts, 900, 905) || inWindow(ts, 1330, 1335) || inWindow(ts, 2100, 2105)
+}

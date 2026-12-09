@@ -1,0 +1,16 @@
+# 编译产物
+*.so
+*.exe
+/futbt
+/bt
+
+# 测试与运行产物
+testdata/*.csv
+*.golden.tmp
+/out/
+/tmp/
+
+# 编辑器
+.idea/
+.vscode/
+*.swp
