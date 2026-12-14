@@ -137,9 +137,56 @@ func init() { moon.Register("imbalance", func() moon.Strategy { return &Imbalanc
 - 同一 tick 里先撮合旧委托，再判出场，最后才回调 `OnTick`；所以这里不需要
   担心“刚下的单在同一 tick 里被止损”。
 
-## 3. 参数扫描与多品种循环
+## 2.5 组合策略：跨品种同向过滤
 
-runner 只跑单品种。参数扫描与多品种都是脚本循环，每个品种/参数臂是独立账户：
+同一份策略跑在多个品种上；用 `HistoryOf` 看领涨/领跌品种，用 `PositionOf`
+控制组合敞口。示例：只有当 `eb` 与 `pp` 最近一根都收涨时，才做多 `l`。
+
+```go
+package mystrat
+
+import "github.com/ztrade/moon"
+
+type Lead struct {
+	n int
+}
+
+func (s *Lead) Name() string          { return "lead" }
+func (s *Lead) ParamSpec() []moon.ParamDef {
+	return []moon.ParamDef{{Name: "n", Desc: "回看根数", Default: 5}}
+}
+func (s *Lead) Init(p moon.Params) error { s.n = p.I("n"); return nil }
+func (s *Lead) OnTick(c moon.Context)   {}
+
+func (s *Lead) OnBar(c moon.Context) {
+	if c.Symbol() != "l" || !c.Position().IsZero() {
+		return
+	}
+	eb := c.HistoryOf("eb", 1)
+	pp := c.HistoryOf("pp", 1)
+	h := c.History(1)
+	if len(eb) == 0 || len(pp) == 0 || len(h) == 0 {
+		return
+	}
+	if eb[0].Close > eb[0].Open && pp[0].Close > pp[0].Open {
+		px := h[0].Close
+		_, _ = c.Enter(1, px*0.99, 0)
+	}
+}
+
+func init() { moon.Register("lead", func() moon.Strategy { return &Lead{} }) }
+```
+
+```bash
+/tmp/bt -strategy lead -symbols eb,pp,l -start 2026-08-01 -end 2026-11-01
+```
+
+注意：`eb/pp` 的 `HistoryOf` 只包含当前时刻已收盘的 bar；如果它们的
+bar 周期或交易时段与 `l` 不同，`len(...)=0` 的时段要显式跳过。
+
+## 3. 参数扫描与组合回测
+
+参数扫描仍是脚本循环，每臂一个独立回测；多品种有两条路，语义完全不同：
 
 ```bash
 set -euo pipefail
@@ -157,26 +204,35 @@ for r in 1.2 1.5 1.8; do
     -report-json "out/ap-tpR-$r.json" >/dev/null
 done
 
-# 多品种：每个品种一个 JSON 报告
+# 组合回测：一个账户共享资金/保证金
+"$BIN" -strategy donchian -symbols eb,pp,l,eg,jm \
+  -start "$START" -end "$END" \
+  -report-json out/portfolio.json >/dev/null
+
+# 分品种拆解（JSON 的 per_symbol 字段）
+jq '.per_symbol[] | {symbol, n: .r.n, mean_r: .r.mean,
+  net_per_risk, gross_pnl, fees}' out/portfolio.json
+```
+
+组合模式下策略要按 `c.Symbol()` 区分回调，用 `c.HistoryOf(sym, n)` 做跨品种
+比较；每个品种的 `OnBar` 都发生在同一时刻所有 bar 收盘之后。
+
+如果只是想要 N 份独立账户的横向对比，用循环跑 `-symbol`：
+
+```bash
 for sym in eb pp l eg jm bu fu br ap ma; do
   "$BIN" -strategy donchian -symbol "$sym" \
     -start "$START" -end "$END" \
     -report-json "out/symbol-$sym.json" >/dev/null
 done
 
-# 汇总
-jq -s 'map({
-  symbol,
-  n: .r.n,
-  mean_r: .r.mean,
-  net_per_risk: .net_per_risk,
-  return_pct: .equity.return_pct,
-  max_dd_pct: .equity.max_dd_pct,
-  same_sign: .half.same_sign
-})' out/symbol-*.json
+jq -s 'map({symbol, n: .r.n, mean_r: .r.mean, net_per_risk,
+  return_pct: .equity.return_pct, max_dd_pct: .equity.max_dd_pct,
+  same_sign: .half.same_sign})' out/symbol-*.json
 ```
 
-注意：这不是组合回测。`N` 个品种各自从 `-equity` 起始，资金不共享。
+注意：循环跑 `-symbol` **不是**组合回测——各品种从各自的 `-equity` 起步，
+资金不共享，也不会有「一个品种占用保证金压缩其它品种手数」的约束。
 
 ## 4. 逐笔明细与机读报告
 
@@ -231,6 +287,9 @@ lots, stopPx, risk, r, fees, reason`。
   `Config.TargetFrac`；参数未声明就不会出现在默认值里，止盈会全平。
 - **多臂共用 Tag**：`RS` 按 `(Tag, OpenID)` 归组，多个臂同 Tag 会把不同臂的
   同号仓合并，统计失真。
-- **用循环跑多个品种当组合回测**：那是 N 个独立账户；组合级资金约束未实现。
+- **用循环跑多个品种当组合回测**：那是 N 个独立账户；组合回测要用
+  `-symbols` / `RunPortfolio`，共享资金与保证金。
+- **组合里对其它品种直接下单**：`Enter/ExitAll/SetStops` 只作用于当前
+  `c.Symbol()`；对其它品种先用 `PositionOf/HistoryOf` 决策，等它的回调再下单。
 - **拿无 tick 区间的结果下结论**：引擎会退回 bar 级兜底并记 warning，
   该区间成交价系统性偏乐观。

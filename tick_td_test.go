@@ -104,3 +104,16 @@ func TestTickRange(t *testing.T) {
 		}
 	}
 }
+
+// 组合回测会给每个品种调小缓存窗口，并在批量合成后 Reset。
+func TestTDFeedCacheWindowAndReset(t *testing.T) {
+	f := &TDFeed{win: map[int64]*dayLoad{1: {}}}
+	f.SetCacheWindow(2, 3)
+	if f.prefetchDays != 2 || f.keepDays != 3 {
+		t.Fatalf("窗口设置错误：prefetch=%d keep=%d", f.prefetchDays, f.keepDays)
+	}
+	f.Reset()
+	if len(f.win) != 0 {
+		t.Fatalf("Reset 后窗口应为空，得 %d", len(f.win))
+	}
+}

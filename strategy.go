@@ -30,6 +30,9 @@ func (p Params) I(k string) int { return int(p[k]) }
 //
 // 同一根 bar 内先逐 tick 调 OnTick，bar 收盘再调 OnBar。
 //
+// 组合回测（RunPortfolio）复用同一个接口：每个品种分别回调，策略用
+// c.Symbol() 区分；HistoryOf / PositionOf 用于跨品种比较。
+//
 // 两者都是一等公民，不放可选接口：数据源和撮合都是 tick，把 tick 视图藏进
 // 「额外接口」等于告诉使用者「这是补丁」。只用 bar 的策略把 OnTick 写成空方法即可——
 type Strategy interface {

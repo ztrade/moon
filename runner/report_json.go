@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sort"
+	"strings"
 
 	"github.com/ztrade/moon"
 )
@@ -17,14 +19,22 @@ import (
 // 逐笔明细不在这里——用 `-out` 导出 CSV，避免单个 JSON 涨到几 MB。
 type Report struct {
 	Strategy string  `json:"strategy"`
-	Symbol   string  `json:"symbol"`
+	Symbol   string  `json:"symbol"` // 单品种=代码；组合=逗号拼接的全部品种
 	Start    string  `json:"start"`
 	End      string  `json:"end"`
 	TF       int     `json:"tf"`
 	FeeMult  float64 `json:"fee_mult"`
 	BarCache bool    `json:"bar_from_cache"` // bar 是否命中本地缓存（false=由 tick 现合成）
 
-	Bars     int `json:"bars"`
+	// Symbols 组合回测入口（-symbols / RunPortfolio）的品种列表（有序）。
+	// 按**运行模式**输出，而不是按品种数：-symbols 只给一个品种时也照常输出。
+	Symbols []string `json:"symbols,omitempty"`
+	// BarCacheBySymbol 组合回测入口逐品种的缓存命中情况（同样按运行模式输出）。
+	BarCacheBySymbol map[string]bool `json:"bar_cache_by_symbol,omitempty"`
+	// PerSymbol 分品种拆解（腿数/回合/R/净收益/成本）。组合回测入口输出。
+	PerSymbol []SymbolOut `json:"per_symbol,omitempty"`
+
+	Bars     int `json:"bars"`     // 单品种=bar 数；组合=各品种 bar 数之和
 	Legs     int `json:"legs"`     // 成交明细条数（半仓止盈会产生多条腿）
 	Rounds   int `json:"rounds"`   // 完整交易回合数
 	Rejected int `json:"rejected"` // 被拒开仓次数（保证金或手数不足）
@@ -39,6 +49,20 @@ type Report struct {
 
 	Fees float64  `json:"-"`
 	Warn []string `json:"warnings,omitempty"`
+}
+
+// SymbolOut 分品种拆解。R 按回合聚合（与总报告同口径）；
+// Gross/Fees 是该品种逐笔腿的金额（可相加），Net 是该品种的
+// 「净利 ÷ 总风险额」，是比值，不能与组合 Net 直接相加。
+type SymbolOut struct {
+	Symbol string         `json:"symbol"`
+	Legs   int            `json:"legs"`
+	Rounds int            `json:"rounds"`
+	R      RStats         `json:"r"`
+	Net    float64        `json:"net_per_risk"`
+	Gross  float64        `json:"gross_pnl"`
+	Fees   float64        `json:"fees"`
+	Exits  map[string]int `json:"exits,omitempty"`
 }
 
 // RStats 单笔 R 的分布特征。
@@ -89,9 +113,12 @@ type CostOut struct {
 }
 
 // buildReport 把内部结果转成对外的 JSON 结构。
-func buildReport(o *opts, symbol string, res *moon.Result) Report {
-	rs := moon.RS(res.Trades)
-	st := moon.CalcStats(rs)
+//
+// portfolio 表示本次是否走组合回测入口（-symbols / RunPortfolio）。组合字段
+// 必须按**运行模式**输出，不能按品种数：-symbols 只给一个品种时仍是组合路径，
+// 报告应与两个以上品种时保持同一形状。
+func buildReport(o *opts, symbols []string, portfolio bool, res *moon.Result) Report {
+	st := moon.CalcStats(moon.RS(res.Trades))
 	a, b := moon.SplitHalf(res.Trades)
 
 	gross := 0.0
@@ -106,11 +133,13 @@ func buildReport(o *opts, symbol string, res *moon.Result) Report {
 	for _, t := range res.Trades {
 		cnt[string(t.Reason)]++
 	}
+	barSrc, bySym := cacheStatus(o, symbols)
+	allCached := barSrc == "本地缓存命中"
 
-	return Report{
-		Strategy: o.strategy, Symbol: symbol,
+	rep := Report{
+		Strategy: o.strategy, Symbol: strings.Join(symbols, ","),
 		Start: o.startS, End: o.endS, TF: o.tf, FeeMult: o.feeMult,
-		BarCache: o.barFromCache,
+		BarCache: allCached,
 		Bars:     res.Bars, Legs: len(res.Trades), Rounds: st.N, Rejected: res.Rejected,
 		R:   RStats{N: st.N, Mean: st.MeanR, Median: st.MedianR, Win: st.WinRate, T: st.TStat, Sum: st.SumR},
 		Net: moon.NetPerRisk(res.Trades),
@@ -135,6 +164,55 @@ func buildReport(o *opts, symbol string, res *moon.Result) Report {
 		Fees:  res.Fees,
 		Warn:  res.Warnings,
 	}
+	if portfolio {
+		rep.Symbols = append([]string(nil), symbols...)
+		rep.BarCacheBySymbol = bySym
+		rep.PerSymbol = buildSymbolOuts(res.Trades, symbols)
+	}
+	return rep
+}
+
+// buildSymbolOuts 按 Trade.Symbol 拆解。symbols 里的品种即使没有成交也会
+// 输出一行零值，便于核对「配置了但没交易」的品种。返回按代码排序的切片。
+func buildSymbolOuts(trades []moon.Trade, symbols []string) []SymbolOut {
+	groups := map[string][]moon.Trade{}
+	for _, t := range trades {
+		groups[t.Symbol] = append(groups[t.Symbol], t)
+	}
+	seen := make(map[string]bool, len(symbols)+len(groups))
+	codes := make([]string, 0, len(symbols)+len(groups))
+	for _, code := range symbols {
+		if !seen[code] {
+			seen[code] = true
+			codes = append(codes, code)
+		}
+	}
+	for code := range groups {
+		if !seen[code] {
+			seen[code] = true
+			codes = append(codes, code)
+		}
+	}
+	sort.Strings(codes)
+	out := make([]SymbolOut, 0, len(codes))
+	for _, code := range codes {
+		ts := groups[code]
+		st := moon.CalcStats(moon.RS(ts))
+		gross, fees := 0.0, 0.0
+		cnt := map[string]int{}
+		for _, t := range ts {
+			gross += (t.ExitPx - t.EntryPx) * float64(t.Dir) * t.Lots
+			fees += t.Fees
+			cnt[string(t.Reason)]++
+		}
+		out = append(out, SymbolOut{
+			Symbol: code, Legs: len(ts), Rounds: st.N,
+			R:     RStats{N: st.N, Mean: st.MeanR, Median: st.MedianR, Win: st.WinRate, T: st.TStat, Sum: st.SumR},
+			Net:   moon.NetPerRisk(ts),
+			Gross: gross, Fees: fees, Exits: cnt,
+		})
+	}
+	return out
 }
 
 // writeReportJSON 把报告写成 JSON 文件。

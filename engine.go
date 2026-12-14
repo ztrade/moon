@@ -71,9 +71,13 @@ type Trade struct {
 // Result 回测结果。
 type Result struct {
 	Trades []Trade
-	// Equity 逐 bar 权益曲线。runner 目前不消费（只打印起止与回撤），
+	// Equity 权益曲线。单品种按 bar 对齐；组合回测按各品种 bar 收盘事件
+	// 采样（与 EquityTs 一一对应）。runner 目前不消费（只打印起止与回撤），
 	// 但它是结果本身的一部分：画资金曲线、算其它风险指标都从这里来。
-	Equity     []float64
+	Equity []float64
+	// EquityTs 与 Equity 一一对应的采样时刻（unix 秒）。
+	// 单品种回测按 bar 对齐，该字段为 nil；组合回测用它定位采样时间。
+	EquityTs   []int64
 	InitEquity float64
 	EndEquity  float64
 	Fees       float64
@@ -82,6 +86,9 @@ type Result struct {
 	MaxDD      float64   // 权益最大回撤（百分比）
 	Risk       RiskStats // 由日收益序列推导的风险调整指标
 	Warnings   []string
+	// Symbols 本次回测涉及的品种（有序）。单品种为 []string{Spec.Code}，
+	// 组合回测为全部品种；逐笔记录里的 Trade.Symbol 仍是各自品种。
+	Symbols []string
 }
 
 // engine 回测引擎。零值不可用，必须用 Run 创建。
@@ -265,6 +272,7 @@ func Run(s Strategy, cfg Config) (*Result, error) {
 		EndEquity: e.markEquity(len(cfg.Bars) - 1),
 		Fees:      e.fees, Bars: len(cfg.Bars), Rejected: e.rejected, Warnings: e.warns,
 		MaxDD: mdd, Risk: CalcRisk(daily, mdd),
+		Symbols: []string{cfg.Spec.Code},
 	}, nil
 }
 
@@ -675,7 +683,7 @@ func (e *engine) doEnter(k int, px float64, dir Dir, stop, target, lots float64)
 		e.warns = append(e.warns, fmt.Sprintf("enter rejected: target %.4f on wrong side of fill %.4f", target, px))
 		return false
 	}
-	fee := e.fee(px, lots, false)
+	fee := e.fee(px, lots, true, false)
 	e.cash -= fee
 	e.fees += fee
 	e.nextLotID++
@@ -1087,7 +1095,7 @@ func (e *engine) partLots(dir int, frac float64) float64 {
 //
 // 开仓费按手数比例分摊到这一腿，使 Trade.Fees = 这笔交易的完整成本。
 func (e *engine) bookTrade(k int, t Tick, l lot, px float64, reason ExitReason) {
-	legFee := e.fee(px, l.lots, e.dayOf(k) == l.openedDay)
+	legFee := e.fee(px, l.lots, false, e.dayOf(k) == l.openedDay)
 	e.cash += (px-l.entryPx)*float64(l.dir)*l.lots - legFee
 	e.fees += legFee
 	e.seq++
@@ -1107,17 +1115,22 @@ func (e *engine) bookTrade(k int, t Tick, l lot, px float64, reason ExitReason) 
 // refreshPos 刷新聚合持仓（策略查询用）。
 func (e *engine) refreshPos() { e.pos = e.book.pos() }
 
-// fee 计算手续费。
-func (e *engine) fee(px, lots float64, isCloseToday bool) float64 {
+// fee 计算手续费。isOpen 与 isCloseToday 必须分开：
+// 开仓用 FeeOpen，平昨用 FeeClose，平今用 FeeToday。
+//
+// 早期实现只有一个 isCloseToday，开仓走 else 分支用了 FeeClose——
+// FeeOpen 与 FeeClose 不同的品种（如某些按月份分化的费率）开仓成本会错。
+func (e *engine) fee(px, lots float64, isOpen, isCloseToday bool) float64 {
 	s := e.spec
 	// ★ 0 表示**免费**，不是「未配置」。三个费率字段必须全部填写。
 	// 之前写成 `if FeeToday > 0` 回落 FeeClose，把「平今免费」的品种（bu/fu）
 	// 按平昨费率多收了钱——而日内策略几乎全是平今，偏差直接进结论。
 	rate := s.FeeOpen
-	if isCloseToday {
-		rate = s.FeeToday
-	} else {
+	if !isOpen {
 		rate = s.FeeClose
+		if isCloseToday {
+			rate = s.FeeToday
+		}
 	}
 	var f float64
 	if s.FeeByMoney {

@@ -42,16 +42,32 @@ func TestFeeSemantics(t *testing.T) {
 	}
 }
 
-// feeOf 复算费率，与 engine.fee 保持同一套语义（不依赖引擎状态）。
+// feeOf 复算**平仓**费率（开仓口径见 TestOpenFeeUsesFeeOpen）。
 func feeOf(s Spec, px, lots float64, isToday bool, mult float64) float64 {
-	rate := s.FeeOpen
+	rate := s.FeeClose
 	if isToday {
 		rate = s.FeeToday
-	} else {
-		rate = s.FeeClose
 	}
 	if s.FeeByMoney {
 		return px * lots * rate / 10000.0 * mult
 	}
 	return lots * rate * mult
+}
+
+// 开仓必须用 FeeOpen，不能走平昨费率。FeeOpen/FeeClose 不同的品种
+// （按月份分化的费率很常见）会因这个口径把开仓成本算错。
+func TestOpenFeeUsesFeeOpen(t *testing.T) {
+	e := &engine{
+		cfg:  Config{FeeMult: 1},
+		spec: Spec{Code: "zz", FeeOpen: 3, FeeClose: 2, FeeToday: 5},
+	}
+	if got := e.fee(100, 2, true, false); got != 6 {
+		t.Errorf("开仓 2 手应按 FeeOpen=3 收 6 元，得 %.2f", got)
+	}
+	if got := e.fee(100, 2, false, false); got != 4 {
+		t.Errorf("平昨 2 手应按 FeeClose=2 收 4 元，得 %.2f", got)
+	}
+	if got := e.fee(100, 2, false, true); got != 10 {
+		t.Errorf("平今 2 手应按 FeeToday=5 收 10 元，得 %.2f", got)
+	}
 }

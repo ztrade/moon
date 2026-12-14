@@ -51,8 +51,9 @@ type opts struct {
 	// bars 按 (品种:乘数) 缓存，多臂扫描不重复读库。
 	// 键必须带乘数：-spec 的合约规则可以覆盖 Mult，不同合约的 bar 价格量纲不同，
 	// 只按品种键会拿错量纲的 bar 去撮合。
-	bars         map[string][]moon.Bar
-	barFromCache bool // 本次回测的 bar 是否命中本地缓存（写进报告便于核对数据来源）
+	bars map[string][]moon.Bar
+	// barCache 逐品种记录 bar 是否命中本地缓存（写进报告便于核对数据来源）。
+	barCache map[string]bool
 }
 
 // defaultCacheDir 默认缓存目录，避免每次回测都从 1800 万条 tick 重合成。
@@ -105,9 +106,39 @@ func resolveTag(explicit, strategy string, p moon.Params, o *opts, symbol string
 	return fmt.Sprintf("%s:%016x", strategy, h.Sum64())
 }
 
+// resolvePortfolioTag 组合回测的臂标签：在单品种指纹的基础上再叠所有品种的
+// 生效规格。品种列表必须已排序，否则同输入会算出不同指纹。
+func resolvePortfolioTag(explicit, strategy string, p moon.Params, o *opts, syms []moon.SymbolConfig) string {
+	if explicit != "" {
+		return explicit
+	}
+	keys := make([]string, 0, len(p))
+	for k := range p {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	h := fnv.New64a()
+	fmt.Fprintf(h, "%s|", strategy)
+	for _, k := range keys {
+		fmt.Fprintf(h, "%s=%v;", k, p[k])
+	}
+	fmt.Fprintf(h, "|risk=%g|maxlots=%g|margincap=%g|feemult=%g|flat=%d|equity=%g|tf=%d|from=%d|to=%d|spec=%s",
+		o.risk, o.maxLots, o.marginCap, o.feeMult, o.flatBefore, o.equity,
+		o.tf, o.startTs, o.endTs, o.specFile)
+	for _, sc := range syms {
+		eff := sc.Spec.Effective(sc.Contract)
+		fmt.Fprintf(h, "|sym=%s;mult=%g;margin=%g;feeOpen=%g;feeClose=%g;feeToday=%g;feeByMoney=%v;nightEnd=%d;dayEnd=%d;contract=%s",
+			sc.Spec.Code, eff.Mult, eff.MarginRate,
+			eff.FeeOpen, eff.FeeClose, eff.FeeToday, eff.FeeByMoney,
+			eff.NightEnd, eff.DayEnd, sc.Contract)
+	}
+	return fmt.Sprintf("%s:%016x", strategy, h.Sum64())
+}
+
 func Main() {
 	var (
 		symbol     = flag.String("symbol", "", "单品种代码（详细报告）")
+		symbolsS   = flag.String("symbols", "", "组合回测（逗号分隔，如 ap,eb,pp；单个品种也走组合路径；共享账户）；与 -symbol 二选一")
 		stratN     = flag.String("strategy", "", "策略名（-list 查看）")
 		paramS     = flag.String("param", "{}", "策略参数 JSON")
 		startS     = flag.String("start", "2023-01-01", "开始日期")
@@ -150,14 +181,26 @@ func Main() {
 	if *stratN == "" {
 		fatalf("必须给 -strategy（-list 查看）")
 	}
-	if *symbol == "" {
-		fatalf("必须给 -symbol")
+	if *symbol != "" && *symbolsS != "" {
+		fatalf("-symbol 与 -symbols 只能给一个")
+	}
+	var symbols []string
+	if *symbolsS != "" {
+		symbols = parseSymbols(*symbolsS)
+		if len(symbols) == 0 {
+			fatalf("-symbols 为空")
+		}
+	} else {
+		if *symbol == "" {
+			fatalf("必须给 -symbol 或 -symbols")
+		}
+		symbols = []string{strings.ToLower(strings.TrimSpace(*symbol))}
 	}
 
 	o := &opts{strategy: *stratN, paramS: *paramS, startS: *startS, endS: *endS,
 		equity: *equity, risk: *risk, maxLots: *maxLots, marginCap: *marginCap, tag: *tag,
 		flatBefore: *flatBef, tf: *tf, feeMult: *feeMult,
-		verbose: *verbose, bars: map[string][]moon.Bar{},
+		verbose: *verbose, bars: map[string][]moon.Bar{}, barCache: map[string]bool{},
 		tdURL: *tdURL, tdUser: *tdUser, tdPass: *tdPass,
 		cacheDir: *cacheDir, specFile: *specFile, contract: *contractS, feeds: map[string]*moon.TDFeed{}}
 	if o.specFile != "" {
@@ -176,17 +219,34 @@ func Main() {
 		fatalf("end: %v", err)
 	}
 
-	res, cfg, err := o.runOne(*symbol)
+	if len(symbols) > 1 && o.contract != "" {
+		fmt.Fprintf(os.Stderr, "注意：-contract %s 会作用到组合里所有品种，只有代码匹配的规则会命中\n", o.contract)
+	}
+
+	// -symbols 是组合入口，即使只给一个品种也走 RunPortfolio；
+	// 报告的“组合字段”按这个模式输出，不能按品种数判断。
+	portfolioMode := *symbolsS != ""
+	var res *moon.Result
+	if portfolioMode {
+		res, err = o.runPortfolio(symbols)
+	} else {
+		res, err = o.runOne(symbols[0])
+	}
 	if err != nil {
 		fatalf("%v", err)
 	}
-	rep := buildReport(o, *symbol, res)
+
+	rep := buildReport(o, symbols, portfolioMode, res)
 	if *jsonOut {
 		if err := printReportJSON(rep); err != nil {
 			fatalf("输出 JSON 失败：%v", err)
 		}
 	} else {
-		report(o, *symbol, cfg, res)
+		if portfolioMode {
+			reportPortfolio(o, symbols, res)
+		} else {
+			report(o, symbols[0], res)
+		}
 	}
 	if *reportJSON != "" {
 		if err := writeReportJSON(*reportJSON, rep); err != nil {
@@ -202,6 +262,23 @@ func Main() {
 		}
 		fmt.Fprintf(os.Stderr, "逐笔已写入 %s（%d 条腿）\n", *outCSV, len(res.Trades))
 	}
+}
+
+// parseSymbols 解析 -symbols：小写、去空、去重、排序。
+// 排序是为了让事件同秒的先后与 OnBar 回调顺序可复现。
+func parseSymbols(s string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, x := range strings.Split(s, ",") {
+		x = strings.ToLower(strings.TrimSpace(x))
+		if x == "" || seen[x] {
+			continue
+		}
+		seen[x] = true
+		out = append(out, x)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // feed 按品种返回并缓存 TDengine tick 源，供「tick 合成 bar」与「tick 撮合」共用同一个实例。
@@ -224,60 +301,84 @@ func (o *opts) feed(symbol string, eff moon.Spec) (*moon.TDFeed, error) {
 	return f, nil
 }
 
-// runOne 跑一个品种。bar 按品种缓存，多臂扫描时不必重复读库。
-func (o *opts) runOne(symbol string) (*moon.Result, moon.Config, error) {
-	var cfg moon.Config
-	spec, ok := moon.LookupSpec(symbol)
-	if !ok {
-		return nil, cfg, fmt.Errorf("未知品种 %q（内置：%v）", symbol, moon.BuiltinCodes())
-	}
+// newStrategy 解析参数、补齐默认值并初始化一份策略实例。
+func (o *opts) newStrategy() (moon.Strategy, moon.Params, error) {
 	strat, err := moon.New(o.strategy)
 	if err != nil {
-		return nil, cfg, err
+		return nil, nil, err
 	}
 	var params moon.Params
 	if err := json.Unmarshal([]byte(o.paramS), &params); err != nil {
-		return nil, cfg, fmt.Errorf("param JSON 解析失败：%w", err)
+		return nil, nil, fmt.Errorf("param JSON 解析失败：%w", err)
 	}
 	params = moon.FillDefaults(strat, params)
 	if err := strat.Init(params); err != nil {
-		return nil, cfg, fmt.Errorf("策略 Init 失败：%w", err)
+		return nil, nil, fmt.Errorf("策略 Init 失败：%w", err)
 	}
+	return strat, params, nil
+}
 
-	// ★ 合成 bar 与撮合必须用**同一个**生效规格（乘数一致）。
-	// -spec 的规则可以按合约覆盖 Mult，TDFeed 用它把 CTP 的每吨报价换成
-	// 每手名义价。若合成 bar 用覆盖后的乘数、撮合 tick 用基础乘数，
-	// 两边的价格就相差一个乘数倍，入场价、止损距离、PnL 全错。
-	eff := spec.Effective(o.contract)
-
+// barsFor 取（或合成）一个品种的 bar。bar 按 (品种:乘数) 缓存，
+// 多臂扫描与组合回测不重复读库。
+//
+// ★ 合成 bar 与撮合必须用**同一个**生效规格（乘数一致）。
+// -spec 的规则可以按合约覆盖 Mult，TDFeed 用它把 CTP 的每吨报价换成
+// 每手名义价。若合成 bar 用覆盖后的乘数、撮合 tick 用基础乘数，
+// 两边的价格就相差一个乘数倍，入场价、止损距离、PnL 全错。
+func (o *opts) barsFor(symbol string, eff moon.Spec) ([]moon.Bar, error) {
+	symbol = strings.ToLower(strings.TrimSpace(symbol))
+	barsKey := fmt.Sprintf("%s:%g", symbol, eff.Mult)
+	if bars, ok := o.bars[barsKey]; ok {
+		return bars, nil
+	}
 	// 唯一数据来源：TDengine 里 ctpmonitor 采集的 tick，现合成 bar。
 	// bar 一律由 tick 现合成，与撮合共用同一批原始数据。
 	// 缓存键带乘数（见 opts.bars 注释）：同品种不同合约乘数不同时不能混用。
-	barsKey := fmt.Sprintf("%s:%g", symbol, eff.Mult)
-	bars, ok := o.bars[barsKey]
-	if !ok {
-		fd, err := o.feed(symbol, eff)
-		if err != nil {
-			return nil, cfg, fmt.Errorf("tick 源不可用：%w", err)
-		}
-		raw, fromCache, err := fd.BarsCached(o.cacheDir, symbol, o.startTs, o.endTs, int64(o.tf)*60)
-		if err != nil {
-			return nil, cfg, fmt.Errorf("tick 合成 bar 失败：%w", err)
-		}
-		o.barFromCache = fromCache
-		if len(raw) == 0 {
-			return nil, cfg, fmt.Errorf("区间内 tick 合成不出 bar")
-		}
-		bars = raw
-		o.bars[barsKey] = bars
+	fd, err := o.feed(symbol, eff)
+	if err != nil {
+		return nil, fmt.Errorf("%s: tick 源不可用：%w", symbol, err)
 	}
+	raw, fromCache, err := fd.BarsCached(o.cacheDir, symbol, o.startTs, o.endTs, int64(o.tf)*60)
+	// 合成结束就释放日缓存：窗口里留的是区间末尾的 tick，而接下来会从区间
+	// 起点逐 bar 撮合；组合回测下每个品种十几天的 tick 会按品种数放大内存。
+	fd.Reset()
+	if err != nil {
+		return nil, fmt.Errorf("%s: tick 合成 bar 失败：%w", symbol, err)
+	}
+	o.barCache[symbol] = fromCache
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("%s: 区间内 tick 合成不出 bar", symbol)
+	}
+	o.bars[barsKey] = raw
+	return raw, nil
+}
 
-	cfg = moon.Config{
-		Spec: eff, Bars: bars, InitEquity: o.equity,
+// runOne 跑一个品种。bar 按品种缓存，多臂扫描时不必重复读库。
+func (o *opts) runOne(symbol string) (*moon.Result, error) {
+	spec, ok := moon.LookupSpec(symbol)
+	if !ok {
+		return nil, fmt.Errorf("未知品种 %q（内置：%v）", symbol, moon.BuiltinCodes())
+	}
+	strat, params, err := o.newStrategy()
+	if err != nil {
+		return nil, err
+	}
+	eff := spec.Effective(o.contract)
+	bars, err := o.barsFor(symbol, eff)
+	if err != nil {
+		return nil, err
+	}
+	feed, err := o.feed(symbol, eff)
+	if err != nil {
+		return nil, fmt.Errorf("tick 源不可用：%w", err)
+	}
+	cfg := moon.Config{
+		Spec: eff, Bars: bars, Feed: feed, InitEquity: o.equity,
 		RiskMoney: o.risk, MaxLots: o.maxLots, MarginCapPct: o.marginCap,
 		FeeMult: o.feeMult, FlatBefore: o.flatBefore,
 		TargetFrac: params.F("tpFrac"),
-		Verbose:    o.verbose, Tag: resolveTag(o.tag, o.strategy, params, o, symbol, eff), Contract: o.contract,
+		Verbose:    o.verbose, Tag: resolveTag(o.tag, o.strategy, params, o, symbol, eff),
+		Contract: o.contract,
 		// 区间起止：首根 bar 之前与末根 bar 窗口之后的行情也进入引擎，
 		// 结束强平按区间内最后一笔行情价成交，而不是较早的末根收盘。
 		From: o.startTs, To: o.endTs,
@@ -285,32 +386,121 @@ func (o *opts) runOne(symbol string) (*moon.Result, moon.Config, error) {
 	if cfg.TargetFrac <= 0 {
 		cfg.TargetFrac = 1
 	}
-	// 成交一律由 tick 判定：把同一个 tick 源挂给引擎，入场用首笔盘口、
-	// 出场逐 tick 判穿价。没有 tick 的时段由引擎回落到 bar 级兜底。
-	feed, err := o.feed(symbol, eff)
-	if err != nil {
-		return nil, cfg, fmt.Errorf("tick 源不可用：%w", err)
-	}
-	cfg.Feed = feed
 	cfg.BarSeconds = int64(o.tf) * 60
 	res, err := moon.Run(strat, cfg)
 	if err != nil {
-		return nil, cfg, fmt.Errorf("回测失败：%w", err)
+		return nil, fmt.Errorf("回测失败：%w", err)
 	}
-	return res, cfg, nil
+	return res, nil
 }
 
-func report(o *opts, symbol string, cfg moon.Config, res *moon.Result) {
+// 组合回测里每个品种一份 TDFeed，日缓存窗口会按品种数叠加内存。
+// 撮合按时间单调推进，2 天预取 + 2 天保留足够覆盖跨午夜的 bar 与短假日，
+// 不需要单品种默认的 8 + 16 天。
+const (
+	portfolioPrefetchDays = 2
+	portfolioKeepDays     = 2
+)
+
+// runPortfolio 跑一次多品种组合回测：一个账户共享资金/保证金。
+func (o *opts) runPortfolio(symbols []string) (*moon.Result, error) {
+	strat, params, err := o.newStrategy()
+	if err != nil {
+		return nil, err
+	}
+	syms := make([]moon.SymbolConfig, 0, len(symbols))
+	for _, symbol := range symbols {
+		spec, ok := moon.LookupSpec(symbol)
+		if !ok {
+			return nil, fmt.Errorf("未知品种 %q（内置：%v）", symbol, moon.BuiltinCodes())
+		}
+		eff := spec.Effective(o.contract)
+		feed, err := o.feed(symbol, eff)
+		if err != nil {
+			return nil, fmt.Errorf("%s: tick 源不可用：%w", symbol, err)
+		}
+		feed.SetCacheWindow(portfolioPrefetchDays, portfolioKeepDays)
+		bars, err := o.barsFor(symbol, eff)
+		if err != nil {
+			return nil, err
+		}
+		syms = append(syms, moon.SymbolConfig{Spec: eff, Bars: bars, Feed: feed, Contract: o.contract})
+	}
+	// 品种已在 parseSymbols 排序；RunPortfolio 也会再排一次。
+	cfg := moon.PortfolioConfig{
+		Symbols: syms, InitEquity: o.equity,
+		RiskMoney: o.risk, MaxLots: o.maxLots, MarginCapPct: o.marginCap,
+		FeeMult: o.feeMult, FlatBefore: o.flatBefore,
+		TargetFrac: params.F("tpFrac"),
+		BarSeconds: int64(o.tf) * 60,
+		Verbose:    o.verbose,
+		Tag:        resolvePortfolioTag(o.tag, o.strategy, params, o, syms),
+		From:       o.startTs, To: o.endTs,
+	}
+	if cfg.TargetFrac <= 0 {
+		cfg.TargetFrac = 1
+	}
+	res, err := moon.RunPortfolio(strat, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("回测失败：%w", err)
+	}
+	return res, nil
+}
+
+// cacheStatus 汇总本次回测的 bar 数据来源。
+func cacheStatus(o *opts, symbols []string) (string, map[string]bool) {
+	bySym := make(map[string]bool, len(symbols))
+	all := len(symbols) > 0
+	for _, s := range symbols {
+		hit := o.barCache[s]
+		bySym[s] = hit
+		all = all && hit
+	}
+	if all {
+		return "本地缓存命中", bySym
+	}
+	return "tick 现合成", bySym
+}
+
+func report(o *opts, symbol string, res *moon.Result) {
 	fmt.Printf("== %s / %s  %s → %s  tf=%dm  fee×%.2f  成交=次根首笔tick盘口 ==\n",
 		o.strategy, symbol, o.startS, o.endS, o.tf, o.feeMult)
-	barSrc := "tick 现合成"
-	if o.barFromCache {
-		barSrc = "本地缓存命中"
-	}
+	barSrc, _ := cacheStatus(o, []string{symbol})
 	fmt.Printf("bar 数据   %s（缓存目录：%s）\n", barSrc, o.cacheDir)
 	fmt.Printf("bars=%d  腿=%d  回合=%d  被拒开仓=%d\n",
 		res.Bars, len(res.Trades), len(moon.RS(res.Trades)), res.Rejected)
+	printResultStats(res)
+}
 
+// reportPortfolio 组合回测的文本报告：总账户 + 分品种拆解。
+func reportPortfolio(o *opts, symbols []string, res *moon.Result) {
+	fmt.Printf("== %s / %s（组合，共享账户）  %s → %s  tf=%dm  fee×%.2f  成交=次根首笔tick盘口 ==\n",
+		o.strategy, strings.Join(symbols, ","), o.startS, o.endS, o.tf, o.feeMult)
+	barSrc, bySym := cacheStatus(o, symbols)
+	fmt.Printf("bar 数据   %s（缓存目录：%s）\n", barSrc, o.cacheDir)
+	for _, s := range symbols {
+		src := "tick 现合成"
+		if bySym[s] {
+			src = "缓存命中"
+		}
+		fmt.Printf("           %s: %s\n", s, src)
+	}
+	fmt.Printf("bars=%d（各品种合计）  腿=%d  回合=%d  被拒开仓=%d\n",
+		res.Bars, len(res.Trades), len(moon.RS(res.Trades)), res.Rejected)
+	printResultStats(res)
+
+	outs := buildSymbolOuts(res.Trades, symbols)
+	if len(outs) > 0 {
+		fmt.Println("\n分品种")
+		for _, x := range outs {
+			fmt.Printf("  %-6s n=%-4d 均值=%+.4f 胜率=%5.1f%% 净/风险=%+.4f 毛利=%+.2f 手续费=%.2f\n",
+				x.Symbol, x.R.N, x.R.Mean, x.R.Win, x.Net, x.Gross, x.Fees)
+		}
+	}
+}
+
+// printResultStats 打印账户层面的统计（文本报告共用）。
+func printResultStats(res *moon.Result) {
 	st := moon.CalcStats(moon.RS(res.Trades))
 	fmt.Printf("\n单笔总R   n=%d  均值=%+.4f  中位=%+.4f  胜率=%.1f%%  t=%+.2f  合计=%+.1f\n",
 		st.N, st.MeanR, st.MedianR, st.WinRate, st.TStat, st.SumR)
@@ -320,7 +510,6 @@ func report(o *opts, symbol string, cfg moon.Config, res *moon.Result) {
 	fmt.Printf("前后半    前半=%+.4f（n=%d）  后半=%+.4f（n=%d）  同号=%v\n",
 		a.MeanR, a.N, b.MeanR, b.N, (a.MeanR >= 0) == (b.MeanR >= 0))
 
-	// 毛利 = 逐笔价差盈亏之和（不含费用），用于看成本吃掉多少
 	gross := 0.0
 	for _, t := range res.Trades {
 		gross += (t.ExitPx - t.EntryPx) * float64(t.Dir) * t.Lots
@@ -355,7 +544,6 @@ func report(o *opts, symbol string, cfg moon.Config, res *moon.Result) {
 	if len(res.Warnings) > 0 {
 		fmt.Printf("警告 %d 条，首条：%s\n", len(res.Warnings), res.Warnings[0])
 	}
-	_ = cfg
 }
 
 func writeCSV(path string, trades []moon.Trade) error {

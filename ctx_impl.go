@@ -1,6 +1,9 @@
 package moon
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 // ctxImpl 是 Context 的唯一实现，绑定在某一次回测的第 k 根 bar 上。
 //
@@ -54,7 +57,29 @@ func (c *ctxImpl) Now() int64 {
 	return c.e.cfg.Bars[c.k].Start
 }
 
+// Symbol 单品种回测里恒为 Spec.Code。
+func (c *ctxImpl) Symbol() string { return c.e.spec.Code }
+
+// Symbols 单品种回测的品种全集只有当前品种。
+func (c *ctxImpl) Symbols() []string { return []string{c.e.spec.Code} }
+
+// HistoryOf 单品种回测里只有当前品种有数据，其它品种返回 nil。
+func (c *ctxImpl) HistoryOf(symbol string, n int) []Bar {
+	if !strings.EqualFold(strings.TrimSpace(symbol), c.e.spec.Code) {
+		return nil
+	}
+	return c.History(n)
+}
+
 func (c *ctxImpl) Position() Position { return c.e.pos }
+
+// PositionOf 单品种回测里只有当前品种有仓。
+func (c *ctxImpl) PositionOf(symbol string) Position {
+	if !strings.EqualFold(strings.TrimSpace(symbol), c.e.spec.Code) {
+		return Position{}
+	}
+	return c.e.pos
+}
 
 // Equity 当前权益。
 //

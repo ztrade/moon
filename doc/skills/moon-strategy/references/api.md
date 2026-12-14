@@ -38,9 +38,13 @@ func (p Params) I(k string) int
 ```go
 type Context interface {
 	History(n int) []Bar
+	HistoryOf(symbol string, n int) []Bar
 	Tick() *Tick
+	Symbol() string
+	Symbols() []string
 	Now() int64
 	Position() Position
+	PositionOf(symbol string) Position
 	Equity() float64
 
 	Enter(dir int, stop, target float64) (int64, error)
@@ -57,17 +61,21 @@ type Context interface {
 
 | 方法 | 语义 |
 |---|---|
-| `History(n)` | 最近 n 根已收盘 bar（含当前根，仅 `OnBar` 时含刚收盘那根）。返回副本，n 超界自动截断。`OnTick` 里右端是上一根，**不含正在形成的 bar**。 |
+| `History(n)` | 当前品种最近 n 根已收盘 bar（含当前根，仅 `OnBar` 时含刚收盘那根）。返回副本，n 超界自动截断。`OnTick` 里右端是上一根，**不含正在形成的 bar**。 |
+| `HistoryOf(symbol, n)` | 指定品种最近 n 根已收盘 bar，口径同 `History`。组合回测里右端是该品种截至当前事件时刻最后一根已收盘 bar；同一时刻的 bar 收盘先全部落定再回调 `OnBar`。 |
+| `Symbol()` / `Symbols()` | 当前回调所属品种 / 本次回测品种全集（有序、副本）。单品种恒为 `Spec.Code`。 |
 | `Tick()` | 当前行情，仅在 `OnTick` 内非 nil；含 `Bids/Asks` 5 档。`OnBar` 里为 nil。 |
 | `Now()` | 当前 bar 开始时间（unix 秒）。空窗 tick 返回其所属空窗窗口起点，恒不晚于行情时刻。 |
-| `Position()` | 聚合**净**头寸（`Dir` + `Lots`）；多空同时存在时只显示净额。 |
-| `Equity()` | 当前权益。`OnTick` 用当前 tick 最新价估值，不会泄漏未收盘 bar 的 Close。 |
+| `Position()` | 当前品种聚合**净**头寸（`Dir` + `Lots`）；多空同时存在时只显示净额。 |
+| `PositionOf(symbol)` | 指定品种的聚合净头寸（组合回测看其它品种用）。 |
+| `Equity()` | 账户当前权益。组合回测是**所有品种共享账户**的总权益（现金 + 全部浮盈）。`OnTick` 用当前 tick 最新价估值，不会泄漏未收盘 bar 的 Close。 |
 | `Enter` | 市价开仓。`dir` 为 `1/-1`；`stop` 必须 >0 且方向正确；`target=0` 不设止盈。返回委托 ID。 |
 | `EnterLimit` | 限价开仓。买单要求对手卖一 ≤ limit、卖单要求买一 ≥ limit 才可成交；未到价留在队列里等。 |
-| `ExitPart(frac)` | 平掉当前仓位的一部分，`frac ∈ (0,1]`，按方向 FIFO。 |
-| `ExitAll` | 多空全部平仓。 |
-| `Cancel/CancelAll` | 撤销未成交委托；已成交/已作废的 Cancel 返回 error。 |
-| `SetStops` | 修改所有持仓的止损/止盈；**传 0 表示取消该项**。 |
+| `ExitPart(frac)` | 平掉**当前品种**仓位的一部分，`frac ∈ (0,1]`，按方向 FIFO。 |
+| `ExitAll` | **当前品种**多空全部平仓。 |
+| `Cancel(id)` | 按委托 ID 撤销未成交委托。ID 全组合唯一，组合里可撤其它品种的挂单；已成交/已作废的返回 error。 |
+| `CancelAll` | 撤销**当前品种**全部未成交委托，返回张数。 |
+| `SetStops` | 修改**当前品种**所有持仓的止损/止盈；**传 0 表示取消该项**。 |
 | `Log` | 受 `Config.Verbose` 控制的日志。 |
 
 ### 委托与成交时序
@@ -191,22 +199,57 @@ type Config struct {
 - `Contract` 非空时启用 `Spec.Rules` 的按合约/月份覆盖。
 - `Tag` 写进每笔 `Trade`，多臂合并统计必须不同。
 
+组合回测用 `PortfolioConfig`：账户与风险参数全组合共享，数据入口换成
+`Symbols` 列表（每项自己的 `Spec/Bars/Feed/Contract`）。
+
+```go
+type SymbolConfig struct {
+	Spec     Spec
+	Bars     []Bar
+	Feed     TickFeed
+	Contract string
+}
+
+type PortfolioConfig struct {
+	Symbols      []SymbolConfig
+	InitEquity   float64
+	RiskMoney    float64
+	MaxLots      float64
+	MarginCapPct float64
+	FeeMult      float64
+	FlatBefore   int
+	TargetFrac   float64
+	BarSeconds   int64
+	From, To     int64
+	Verbose      bool
+	Tag          string
+}
+```
+
+必填/默认与 `Config` 相同（`Symbols` 不能为空、每个品种都要有 Bars 与 Feed）；
+`Symbols` 会被按代码排序，重复品种报错。
+
 ```go
 type Result struct {
 	Trades     []Trade
-	Equity     []float64 // 逐 bar 权益
+	Equity     []float64 // 单品种逐 bar；组合按 bar 收盘事件采样
+	EquityTs   []int64   // 与 Equity 对应；单品种为 nil
 	InitEquity float64
 	EndEquity  float64
 	Fees       float64
-	Bars       int
+	Bars       int // 单品种=bar 数；组合=各品种 bar 数之和
 	Rejected   int
 	MaxDD      float64
 	Risk       RiskStats
 	Warnings   []string
+	Symbols    []string // 本次回测品种（单品种为 []string{Spec.Code}）
 }
 ```
 
-`moon.Run(s Strategy, cfg Config) (*Result, error)` 跑一次回测。
+`moon.Run(s Strategy, cfg Config) (*Result, error)` 跑单品种回测。
+`moon.RunPortfolio(s Strategy, cfg PortfolioConfig) (*Result, error)` 跑组合回测：
+现金/手续费/权益/保证金占用共享；事件按时间全局排序，同一时刻先收所有 bar
+再统一回调 `OnBar`；每个品种独立持仓簿，收尾各自强平。
 
 ## 5. 品种 Spec 与 spec JSON
 
@@ -273,6 +316,10 @@ type TickFeed interface {
 - `(*TDFeed).BarsFromTicks(from, to, period)`：分段拉 tick 合成 bar。
 - `(*TDFeed).BarsCached(cacheDir, symbol, from, to, period)`：先查本地缓存，
   未命中再合成并写回；period 同样是**秒**。返回 `(bars, fromCache, err)`。
+- `(*TDFeed).Reset()`：清空已加载的日缓存。批量合成后调用可释放区间末尾的
+  日数据，避免组合回测按品种数放大内存；之后按需重新加载。
+- `(*TDFeed).SetCacheWindow(prefetch, keep)`：调整日缓存的预取/保留天数
+  （默认 8/16）。组合回测里每个品种一份 feed，runner 会调成 2/2 控制内存。
 - 缓存默认目录 `~/.cache/moon`；key 含品种、周期、区间、乘数与合成口径版本。
 - `mult` 必须与 `Spec.Effective(contract).Mult` 一致：合成 bar 与撮合共用它换算价格。
 
@@ -323,7 +370,8 @@ func main() { runner.Main() }
 |---|---|---|
 | `-list` | — | 列出已注册策略并退出 |
 | `-strategy` | 空 | 策略名（必填，除 `-list/-dump-spec`） |
-| `-symbol` | 空 | 单品种小写代码（必填） |
+| `-symbol` | 空 | 单品种小写代码（与 `-symbols` 二选一） |
+| `-symbols` | 空 | 组合回测（逗号分隔，如 `ap,eb,pp`，可只给一个）；共享账户 |
 | `-param` | `{}` | 策略参数 JSON |
 | `-start` | `2023-01-01` | 开始日期（CST） |
 | `-end` | `2026-11-01` | 结束日期，**不含当日** |
@@ -346,7 +394,8 @@ func main() { runner.Main() }
 | `-spec` | 空 | 品种参数 JSON |
 | `-dump-spec` | `false` | 导出当前品种参数 JSON |
 
-runner 只跑**单品种**；多品种请用脚本循环（每个品种是独立账户，不是组合回测）。
+`-symbol` 跑单品种；`-symbols` 跑**组合回测**：一个账户共享现金与保证金。
+脚本循环跑多次 `-symbol` 仍是 N 个独立账户，不是组合结果。
 
 ### 逐笔 CSV 列
 
@@ -361,9 +410,20 @@ risk, r, fees, reason`
 rejected, r{...}, net_per_risk, half{...}, equity{...}, risk{...}, cost{...},
 exits{...}, warnings`
 
+组合回测入口额外输出：只要本次走的是 `-symbols` / `RunPortfolio`，即使只给
+一个品种，也按组合报告的同一形状输出：
+
+- `symbols`: 品种列表；
+- `bar_cache_by_symbol`: 逐品种缓存命中；
+- `per_symbol`: 分品种 `legs/rounds/r{...}/net_per_risk/gross_pnl/fees/exits`；
+  配置了但没成交的品种也会输出零值一行；
+- 顶层 `symbol` 为逗号拼接的品种列表。
+
+单品种 `-symbol` 路径不输出以上字段，保持旧报告形状。
+
 字段名是稳定契约；新增只追加。
 
-## 9. 直接调用 moon.Run
+## 9. 直接调用 moon.Run / RunPortfolio
 
 不用 runner 时（例如在 `go test` 里用内存数据）：
 
@@ -380,3 +440,19 @@ res, err := moon.Run(strategy, moon.Config{
 	From: from, To: to,
 })
 ```
+
+组合回测同理，把每个品种的 `Spec/Bars/Feed` 放进 `Symbols`：
+
+```go
+res, err := moon.RunPortfolio(strategy, moon.PortfolioConfig{
+	Symbols: []moon.SymbolConfig{
+		{Spec: apSpec, Bars: apBars, Feed: apFeed},
+		{Spec: ebSpec, Bars: ebBars, Feed: ebFeed},
+	},
+	InitEquity: 100000, RiskMoney: 1000, MarginCapPct: 40,
+	BarSeconds: 1800, From: from, To: to,
+})
+```
+
+组合里策略通过 `c.Symbol()` 区分回调；`HistoryOf/PositionOf` 看其它品种。
+同一时刻的 bar 收盘会先全部落定再回调 `OnBar`，所以跨品种历史是同步的。

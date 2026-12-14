@@ -1,6 +1,6 @@
 ---
 name: moon-strategy
-description: 使用 moon（Go 国内商品期货 tick 级交易/回测内核）编写策略、跑回测、解读结果。当任务涉及 github.com/ztrade/moon、实现 moon.Strategy、用 runner.Main 编译 bt 执行回测、TDFeed/AggregateTicks 合成 bar、品种 spec 或 Trade/Stats 统计时使用。只覆盖回测，实盘 CTP 尚未实现。
+description: 使用 moon（Go 国内商品期货 tick 级交易/回测内核）编写策略、跑回测、解读结果。当任务涉及 github.com/ztrade/moon、实现 moon.Strategy、用 runner.Main 编译 bt 执行回测、单品种 -symbol 或多品种组合 -symbols/RunPortfolio（共享账户）、TDFeed/AggregateTicks 合成 bar、品种 spec 或 Trade/Stats 统计时使用。只覆盖回测，实盘 CTP 尚未实现。
 ---
 
 # moon 使用 Skill
@@ -93,10 +93,57 @@ func init() { moon.Register("demo", func() moon.Strategy { return &Demo{} }) }
 - 参数缺失时由 `FillDefaults` 用 `ParamSpec` 的 `Default` 补齐，
   `-param '{"n":30}'` 覆盖。
 
+## 多品种组合策略
+
+同一个 `Strategy` 接口也用于组合回测。`OnTick/OnBar` 会按品种分别回调，
+用 `c.Symbol()` 区分：
+
+```go
+func (s *Spread) OnBar(c moon.Context) {
+    switch c.Symbol() {
+    case "ap":
+        h := c.History(20)                 // 当前品种
+        _ = h
+    case "eb":
+        if c.PositionOf("ap").IsZero() {   // 看其它品种的净头寸
+            return
+        }
+        ap := c.HistoryOf("ap", 20)        // 其它品种已收盘 bar（as-of）
+        _ = ap
+    }
+}
+```
+
+组合语义：
+
+- `Init` 只调用一次；品种全集在第一次回调时用 `c.Symbols()` 取（或直接按
+  `c.Symbol()` 懒初始化自己的状态）。
+- **共享账户**：现金、手续费、保证金占用是全局的，一个品种占用的保证金
+  会压缩其它品种的可开手数。
+- 事件按时间全局排序；同一时刻先收所有 bar 再统一回调 `OnBar`，
+  所以跨品种 `HistoryOf` 能看到彼此同一时刻刚收盘的 bar。
+- 每个品种独立持仓簿与委托队列；`Position()`/`ExitAll()`/`SetStops()` 只作用于
+  当前品种，跨品种用 `PositionOf`/`HistoryOf`。
+- 收尾对每个品种各自强平，`Trade.Symbol` 标明来源。
+- 引擎仍不做「同链一仓」「并发品种上限」这类组合风控，策略自己判断。
+- 组合不做跨品种对冲保证金优惠（保证金逐品种全额相加）。
+
+runner 直接支持：
+
+```bash
+/tmp/bt -strategy spread -symbols ap,eb -start 2026-08-01 -end 2026-11-01
+```
+
+走 `-symbols` 时（即使只给一个品种），`-json` 报告会额外输出 `symbols`、
+`bar_cache_by_symbol`、`per_symbol`（分品种 R/净收益/成本）。
+
 ## 回测命令与常用参数
 
 ```bash
 /tmp/bt -strategy demo -symbol ap -start 2026-08-01 -end 2026-11-01
+
+# 多品种组合：一个账户共享资金/保证金
+/tmp/bt -strategy demo -symbols ap,eb,pp -start 2026-08-01 -end 2026-11-01
 
 # 参数覆盖 + 半仓止盈
 /tmp/bt -strategy demo -symbol ap -param '{"n":30,"tpFrac":0.5}'
@@ -114,6 +161,7 @@ func init() { moon.Register("demo", func() moon.Strategy { return &Demo{} }) }
 |---|---|---|
 | `-strategy` | — | 策略名；`-list` 查看已注册策略 |
 | `-symbol` | — | 单品种代码（小写，如 `ap`、`eb`） |
+| `-symbols` | — | 组合回测（逗号分隔，如 `ap,eb,pp`，可只给一个）；与 `-symbol` 二选一，共享账户 |
 | `-start` / `-end` | `2023-01-01` / `2026-11-01` | 起止日期，**`-end` 不含当日** |
 | `-tf` | `30` | 合成周期（分钟，`1`=1m） |
 | `-param` | `{}` | 策略参数 JSON |
@@ -141,14 +189,17 @@ tick，所以运行前必须有可访问的 TDengine（或用自定义 `TickFeed
 |---|---|
 | `moon.Register` / `moon.New` / `moon.Names` | 策略注册与查找 |
 | `moon.FillDefaults` | 用 `ParamSpec` 补齐参数默认值 |
-| `moon.Run(strategy, Config)` | 跑一次回测，返回 `*Result` |
-| `Context.History(n)` | 最近 n 根已收盘 bar（返回副本） |
+| `moon.Run(strategy, Config)` | 单品种回测，返回 `*Result` |
+| `moon.RunPortfolio(strategy, PortfolioConfig)` | 多品种组合回测（共享账户），返回 `*Result` |
+| `Context.History(n)` | 当前品种最近 n 根已收盘 bar（返回副本） |
+| `Context.HistoryOf(symbol, n)` | 指定品种最近 n 根已收盘 bar（as-of，跨品种比较用） |
+| `Context.Symbol() / Symbols()` | 当前回调品种 / 本次回测品种全集 |
 | `Context.Tick()` | 当前 tick（仅 `OnTick` 非 nil，含 5 档盘口） |
-| `Context.Enter / EnterLimit` | 市价 / 限价开仓（必须给 stop） |
-| `Context.ExitPart / ExitAll` | 部分 / 全部平仓 |
-| `Context.SetStops(stop, target)` | 修改持仓止损止盈；传 0 表示取消 |
-| `Context.Cancel / CancelAll` | 撤销未成交委托 |
-| `Context.Position / Equity / Now / Log` | 持仓 / 权益 / 时间 / 日志 |
+| `Context.Enter / EnterLimit` | 当前品种市价 / 限价开仓（必须给 stop） |
+| `Context.ExitPart / ExitAll` | 当前品种部分 / 全部平仓 |
+| `Context.SetStops(stop, target)` | 修改当前品种持仓止损止盈；传 0 表示取消 |
+| `Context.Cancel / CancelAll` | 按 ID 撤销（可跨品种）/ 撤销当前品种全部未成交委托 |
+| `Context.Position / PositionOf / Equity / Now / Log` | 当前品种持仓 / 指定品种持仓 / 组合权益 / 时间 / 日志 |
 | `moon.AggregateTicks(ticks, periodSec)` | tick 合成 bar |
 | `TDFeed.BarsCached / BarsFromTicks` | 从 TDengine 合成 bar（带/不带缓存） |
 | `moon.CalcStats(moon.RS(trades))` | 按回合聚合的 R 统计 |
@@ -183,7 +234,9 @@ tick，所以运行前必须有可访问的 TDengine（或用自定义 `TickFeed
     三个费率字段都必须填，`0` 表示免费（但不能三个全 0）。
 11. **没有 tick 的 bar 只能兜底**：引擎用 bar 的 OHLC 判出场并记 warning。
     这种区间结论不可信，不要用它下结论。
-12. **单品种单账户**：多品种用脚本循环是 N 个独立账户，不是组合回测。
+12. **组合回测是一个账户**：`-symbols` / `RunPortfolio` 共享资金与保证金；
+    脚本循环跑多次 `-symbol` 仍是 N 个独立账户，不能当成组合结果。
+    组合级风控（同链一仓、并发上限、对冲保证金）由策略或后续账户层负责。
 13. **结果可复现**：相同输入必须逐笔一致。多臂合并统计时每个臂必须不同 `Tag`；
     runner 默认按策略名+参数等输入生成指纹，显式 `-tag` 可覆盖。
 
@@ -205,8 +258,8 @@ tick，所以运行前必须有可访问的 TDengine（或用自定义 `TickFeed
 1. 给出完整 `.go` 文件（含 `init()` 注册），不要只给片段。
 2. 5 个接口方法都要实现；纯 bar 策略把 `OnTick` 写成空方法。
 3. 解释每个参数的含义与默认值；需要止盈比例时使用 `tpFrac`。
-4. 至少给一条 `go build` 和一条可直接执行的 `bt` 回测命令；
-   不要编造当前 runner 不存在的参数（例如没有 `-symbols`、`-fill`）。
+4. 至少给一条 `go build` 和一条可直接执行的 `bt` 回测命令；单品种用 `-symbol`，
+   组合用 `-symbols`。不要编造 runner 不存在的参数（例如 `-fill`）。
 5. 只使用 `Context` 暴露的数据与下单方法；不要访问未来数据。
 6. 用户要实盘/自动交易时，明确说明 `Broker`/`CTPBroker` 未实现，只给回测方案。
 
@@ -216,5 +269,5 @@ tick，所以运行前必须有可访问的 TDengine（或用自定义 `TickFeed
 ## 参考
 
 - `references/api.md` —— Strategy / Context / Config / Spec / 数据源 / 统计的完整字段与语义
-- `references/examples.md` —— bar 策略、tick 策略、参数扫描、多品种循环的完整示例
+- `references/examples.md` —— bar 策略、tick 策略、参数扫描、组合回测的完整示例
 - 仓库设计：`doc/design.md`；用法总览：`README.md`

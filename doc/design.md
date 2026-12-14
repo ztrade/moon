@@ -9,7 +9,7 @@
 | 是 | 不是 |
 |---|---|
 | 逐 bar 推进的 **as-of** 回测，结构上不允许未来函数 | 高频/做市系统 |
-| 期货特有成本：逐品种保证金、手续费、平今、交易分钟 | 组合级资金分配（后续） |
+| 期货特有成本：逐品种保证金、手续费、平今、交易分钟 | 组合级资金分配优化（已支持共享账户，不做风险预算优化） |
 | tick 级撮合：用真实盘口价成交 | 盘口排队/毫秒抢单 |
 | 回测与实盘**共用同一份策略代码** | 图形界面 |
 | 核心逻辑能在 `go test` 里毫秒级验证 | 兼容任何第三方插件 ABI |
@@ -31,20 +31,30 @@ cmd/bt (策略仓库)  →  mystrat (策略仓库)  →  moon (本仓库)
 
 ```go
 type Context interface {
-    History(n int) []Bar   // 右端恒为「当前已收盘 bar」
+    History(n int) []Bar             // 右端恒为「当前品种已收盘 bar」
+    HistoryOf(symbol string, n int) []Bar // 其它品种，同样是 as-of
+    Symbol() string                  // 当前回调属于哪个品种
+    Symbols() []string               // 本次回测的品种全集
     Now() int64
-    Position() Position
-    Equity() float64
-    Enter(dir int, stop, target float64) error
-    ExitPart(frac float64) error
-    ExitAll() error
+    Position() Position              // 当前品种
+    PositionOf(symbol string) Position // 其它品种
+    Equity() float64                 // 组合总权益（单品种时即账户权益）
+    Enter(dir int, stop, target float64) (int64, error)
+    EnterLimit(dir int, limit, stop, target float64) (int64, error)
+    ExitPart(frac float64) (int64, error)
+    ExitAll() (int64, error)
+    Cancel(id int64) error
+    CancelAll() int
     SetStops(stop, target float64)
     Log(format string, args ...any)
 }
 ```
 
 **没有** `AllBars()`、**没有** `BarsAfter(t)`、**不暴露底层切片**。
-`History(n)` 返回副本，且右端恒为当前 bar，n 超界自动截断。
+`History(n)`/`HistoryOf` 返回副本，右端恒为「当前已收盘 bar」，n 超界自动截断。
+组合回测里 `HistoryOf` 的右端是该品种截至**当前事件时刻**最后一根已收盘 bar：
+同一时刻的 bar 收盘会先全部落定、再统一回调 `OnBar`，所以跨品种可以看到彼此
+同一时刻刚收盘的 bar；更晚或正在形成的 bar 一律不可见。
 
 为什么这么较真：同一套 30m 分型规则，在能一次拿到全历史的研究脚本上算出
 **+0.15~0.23R**，换成严格 as-of 推进后是 **0.000**。差别不在规则，在能不能偷看未来。
@@ -114,6 +124,10 @@ bars, _, err := feed.BarsCached(dir, sym, from, to, 1800) // 带本地缓存
 
 缓存 key 含合成口径版本（`barsCacheVersion`），合成逻辑一改旧缓存自动失效，
 避免拿错口径的 bar 下结论。写入用「临时文件 + rename」，中断不留半截文件。
+
+组合回测里每个品种各有一份 `TDFeed`：批量合成后调用 `Reset` 释放区间末尾的
+日缓存（合成窗口的位置与随后从区间起点开始的逐 bar 撮合不匹配），并用
+`SetCacheWindow(2,2)` 把预取/保留天数调小，避免 N 个品种各驻留十余天 tick。
 
 ---
 
@@ -228,6 +242,33 @@ lots = min( floor(RiskMoney / |入场价 − 止损价|),
 ```
 
 两个上限取小：风险预算与保证金占用。任何一项算不出 ≥1 手就不开仓。
+
+### 5.6 多品种组合（共享账户）
+
+`RunPortfolio` 把「一个账户、一份策略实例、多个品种」放进同一个事件循环：
+
+- **账户共享**：现金、手续费、权益、保证金占用、手数闸门都是全局的。
+  一个品种占用的保证金会直接压缩其它品种的可开手数。
+  「脚本循环跑 N 次单品种」是 N 个独立账户，不是组合——这是两者的分界。
+- **事件全局排序**：同一时刻先处理所有 bar 收盘（先推进全部品种的状态与
+  权益采样），再统一回调各品种的 `OnBar`；之后才处理该时刻的 tick。
+  同一时刻的多笔 tick 按品种代码排序。时间戳相同时 bar 收盘优先于 tick。
+  bar 的收盘事件时间是**窗口终点**，而不是单品种引擎里的「最后一笔 tick 之后」，
+  这样其它品种仍在本窗口内的 tick 会先被消费，跨品种的先后关系确定且不泄漏未来。
+- **逐品种持仓簿**：引擎仍不限制持仓笔数；加仓、锁仓、只持一仓都由策略决定。
+  `PositionOf` 看其它品种，`Trade.Symbol` 记录来源，`OpenID` 在组合内唯一。
+- **手数**：风险预算与 `MaxLots` 按单笔；保证金上限按**全组合已占用**扣减，
+  每手保证金用「拟成交价 × 该品种保证金率」，其它品种按各自最新价估值。
+- **交易日**：开仓归属与平今/平昨按**该品种自己**的 `TradingDay` 判断，
+  不会被其它品种的事件覆盖。组合日收益另用一条**单调递增**的日轴：
+  取各事件 `TradingDay` 的运行最大值，低于日轴的事件不回拨；日收益再按
+  交易日全局归并（同一交易日只取最后一条），避免股指/商品日历交错时
+  把同一交易日拆成多段。
+- **收尾**：每个品种按自己的最后一笔行情（无行情回落末根收盘）强平，
+  再记最终权益；强平的手续费也按各品种自己的交易日判平今/平昨。
+
+组合回测不做跨品种对冲保证金优惠、不做组合级风控规则（如「同链一仓」），
+这些属于策略或后续的账户层扩展。
 
 ---
 
@@ -348,12 +389,15 @@ bt -dump-spec > specs/specs.json             # 导出内置表作为模板
 
 1. **主力连续 tick**：换月处的跳空**没有剔除**。后果：换月附近的分型与 ATR 可能被
    假跳空污染。修法是把逐合约 tick 灌进来（数据源已支持按合约建表，缺的是主力映射）。
-2. **只支持单品种**：一次跑一个品种、一个独立账户。
-   （**单品种内部**不再限制笔数：引擎可持多笔、可加仓、可锁仓，每笔独立止损止盈；
-   「只持一仓」「同链一仓」这类是策略的风控规则，写进策略而不是引擎。）
-   组合级规则（共享资金池、并发持仓上限）**未实现**——
-   注意「用脚本循环跑 N 个品种」不等于组合回测：那是 N 个各自 10 万的独立账户，
-   不是「一个 10 万账户同时持有这几个品种」。后者才是实盘的真实约束。
+2. **组合级规则仍由策略负责**：`RunPortfolio` 已实现共享资金池与跨品种保证金占用，
+   但「同链只能留一仓」「同时最多持有 N 个品种」「按组合波动定手数」这类规则
+   没有内置，策略要用 `PositionOf` / `Equity` 自己判断。
+   **不做跨品种对冲保证金优惠**：保证金逐品种全额相加，套利/锁仓组合的真实
+   保证金优惠未建模，偏保守。
+   **组合日轴 vs 单品种交易日**：组合日收益用事件 `TradingDay` 的运行最大值
+   作为单调日轴（并按交易日全局归并）；各品种 CTP 交易日不一致时，该日轴
+   与单品种回测（直接使用该品种 `TradingDay`）可能略有差异。
+   开仓归属与平今/平昨不受影响，始终按各品种自己的 `TradingDay` 判断。
 3. **500ms 精度**：CTP 行情是快照不是逐笔，盘口排队、毫秒抢单模拟不了；
    tick 只有 5 档，大单冲击成本估不出来。**回测依然偏乐观**，只是把乐观幅度从
    0.084R 压到了可接受范围。
@@ -378,10 +422,20 @@ bt -dump-spec > specs/specs.json             # 导出内置表作为模板
 | `TestTargetFraction` | 半仓止盈两条腿、R 加权合并 |
 | `TestMarginCapLimitsLots` | 保证金上限约束手数 |
 | `TestFeePerLotAndToday` | 逐手费率与平今 |
+| `TestOpenFeeUsesFeeOpen` | 开仓用 FeeOpen，不回落到平昨费率 |
 | `TestTickEntryUsesAsk` | tick 级入场按卖一成交 |
 | `TestTickStopUsesBid` / `Ask` | tick 级止损按买一/卖一成交 |
 | `TestTickNoDataFallsBackToBar` | 无 tick 时退回 bar 级 |
 | `TestAsofTruncationInvariance` | **as-of 守门测试** |
+| `TestPortfolioSharedMarginAcrossSymbols` | 组合账户共享保证金、后成交品种被拒 |
+| `TestPortfolioBarCloseSynchronized` | 同一时刻收盘的跨品种 bar 互相可见 |
+| `TestPortfolioHistoryOfAsOf` | 组合 `HistoryOf` 不暴露未收盘/未来 bar |
+| `TestPortfolioEndCloseAllSymbols` | 收尾强平覆盖所有品种、权益可对账 |
+| `TestPortfolioFeeUsesOwnTradingDay` | 平今/平昨按品种自己的交易日，不被其它品种覆盖 |
+| `TestPortfolioDailyReturnsNoDuplicateDays` | 组合日轴单调、同一交易日不重复计日 |
+| `TestPortfolioAsofTruncationInvariance` | 组合回测的 as-of 守门测试 |
+| `TestPortfolioFeedErrorStops` | 任一品种数据源失败立即中止 |
+| `TestPortfolioDeterministic` | 相同输入逐笔一致 |
 | `TestTDFeedProbe` | 真实 TDengine 连通与时间口径（无库时跳过） |
 
 验收标准：`go test ./...` 全绿；同一区间重复回测结果逐位一致。

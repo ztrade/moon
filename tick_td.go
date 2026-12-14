@@ -32,13 +32,18 @@ type TDFeed struct {
 	//   （实测 AP 差 10 倍、EB 差 5 倍）。
 	mult float64
 
-	// 预取窗口：请求第 D 天时，后台并发加载 D+1..D+tdPrefetchDays。
+	// 预取窗口：请求第 D 天时，后台并发加载 D+1..D+(prefetchDays)。
 	// 引擎按天顺序推进，所以串行调用也能吃满并发——外面看到的语义仍是
 	// 「按需返回某一天的 tick」，没有把并发暴露给引擎。
 	// 之前是单天缓存（cDay/cTs），950 天的 REST+JSON 完全串行：
 	// 单品种 3.8 年 user 171s（JSON 解析占大头），24 核只用到 1 核。
-	wmu sync.Mutex
-	win map[int64]*dayLoad
+	//
+	// 组合回测里每个品种各有一份 TDFeed，窗口内存按品种数放大；
+	// 用 SetCacheWindow 给组合回测调小预取/保留天数。
+	wmu          sync.Mutex
+	win          map[int64]*dayLoad
+	prefetchDays int64
+	keepDays     int64
 }
 
 // 预取并发天数。8 天在途、每天约 4MB 解析后内存，约 35MB 峰值；
@@ -75,11 +80,13 @@ func NewTDFeed(baseURL, user, pass, symbol string, mult float64) (*TDFeed, error
 		mult = 1
 	}
 	f := &TDFeed{
-		base: baseURL,
-		auth: "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass)),
-		hc:   &http.Client{Timeout: 120 * time.Second},
-		mult: mult,
-		win:  map[int64]*dayLoad{},
+		base:         baseURL,
+		auth:         "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass)),
+		hc:           &http.Client{Timeout: 120 * time.Second},
+		mult:         mult,
+		win:          map[int64]*dayLoad{},
+		prefetchDays: tdPrefetchDays,
+		keepDays:     tdKeepDays,
 	}
 	tbl, err := f.resolve(strings.ToLower(symbol))
 	if err != nil {
@@ -91,6 +98,37 @@ func NewTDFeed(baseURL, user, pass, symbol string, mult float64) (*TDFeed, error
 
 // Table 返回解析到的主连子表名（便于核对）。
 func (f *TDFeed) Table() string { return f.table }
+
+// SetCacheWindow 调整日缓存的预取/保留天数（0 表示不预取/不保留历史）。
+//
+// 单品种回测用默认值即可（8 天预取、16 天保留，约几十 MB）。
+// 组合回测里每个品种一份 TDFeed，窗口内存按品种数叠加；撮合按时间单调推进，
+// 只需要当前日附近的数据，所以 runner 会给组合里的 feed 调小这两个值。
+// 应在开始取数前调用。
+func (f *TDFeed) SetCacheWindow(prefetchDays, keepDays int) {
+	if prefetchDays < 0 {
+		prefetchDays = 0
+	}
+	if keepDays < 0 {
+		keepDays = 0
+	}
+	f.wmu.Lock()
+	f.prefetchDays = int64(prefetchDays)
+	f.keepDays = int64(keepDays)
+	f.wmu.Unlock()
+}
+
+// Reset 清空已加载的日缓存。
+//
+// 批量合成 bar（BarsFromTicks / BarsCached）按天顺序推进，结束时窗口里留下的是
+// **区间末尾**的若干天；随后从区间起点逐 bar 撮合时，这些「未来」的日数据既不会
+// 再被顺序命中，又会在多品种组合里按品种数成倍占用内存（每品种十余天 tick）。
+// 所以在批量合成结束后主动释放，把内存换成一两次多余的按天查询。
+func (f *TDFeed) Reset() {
+	f.wmu.Lock()
+	f.win = map[int64]*dayLoad{}
+	f.wmu.Unlock()
+}
 
 // resolve 在 information_schema 里找出该品种的主连子表。
 func (f *TDFeed) resolve(symbol string) (string, error) {
@@ -150,7 +188,7 @@ func tickRange(ts []Tick, from, to int64) []Tick {
 }
 
 // loadDay 返回某一天的 tick。窗口里已有就等它加载完；没有则现发起，
-// 同时把后面 tdPrefetchDays 天也丢给后台并发加载——引擎按天顺序推进，
+// 同时把后面 prefetchDays 天也丢给后台并发加载——引擎按天顺序推进，
 // 等它走到下一天时数据通常已就绪，串行调用因此能吃满多核。
 func (f *TDFeed) loadDay(day int64) ([]Tick, error) {
 	f.wmu.Lock()
@@ -178,15 +216,15 @@ func (f *TDFeed) ensureLocked(day int64) *dayLoad {
 
 // prefetchLocked 并发预取 day 之后的若干天（调用方必须持有 wmu）。
 func (f *TDFeed) prefetchLocked(day int64) {
-	for i := int64(1); i <= tdPrefetchDays; i++ {
+	for i := int64(1); i <= f.prefetchDays; i++ {
 		f.ensureLocked(day + i*86400)
 	}
 }
 
-// evictLocked 丢弃 day 之前 tdKeepDays 天以外、且已加载完成的任务（调用方必须持有 wmu）。
+// evictLocked 丢弃 day 之前 keepDays 天以外、且已加载完成的任务（调用方必须持有 wmu）。
 // 仍在加载的不删：删了会让已经拿到 *dayLoad 的调用方等不到 done。
 func (f *TDFeed) evictLocked(day int64) {
-	cut := day - tdKeepDays*86400
+	cut := day - f.keepDays*86400
 	for d, e := range f.win {
 		if d >= cut {
 			continue

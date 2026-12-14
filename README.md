@@ -31,6 +31,7 @@ moon 只描述「市场怎么运作」，盯盘、信号、下单这些属于上
 | **部分平仓** | `Config.TargetFrac` 控制止盈平仓比例，引擎自记账，不冻结订单资金 |
 | **交易时间感知** | 交易日归属、夜盘、时段结束前强平、开盘禁入窗口 |
 | **逐笔可核** | 每笔留痕：成交价、止损位、R、出场原因、手续费 |
+| **组合共享账户** | 多品种事件全局排序，现金/保证金跨品种共享，跨品种 as-of 视图 |
 
 ## 仓库边界
 
@@ -42,7 +43,7 @@ cmd/bt (策略仓库)  →  mystrat (策略仓库)  →  moon (本仓库)
 ```
 
 框架永不 import 策略。这样框架的 API 一旦稳定就能冻结，加策略不必动框架。
-框架逻辑 **1617 行**（另有测试 733 行、通用 runner 373 行），`go test` 毫秒级全绿。
+框架逻辑约 **5.8k 行**（测试另计），`go test` 毫秒级全绿。
 
 ## 用法
 
@@ -55,9 +56,13 @@ go build -o /tmp/bt ./cmd/bt
 
 /tmp/bt -list                              # 列出策略
 /tmp/bt -strategy my -symbol ap -start 2026-08-01 -end 2026-11-01
+
+# 多品种组合：一个账户共享资金/保证金
+/tmp/bt -strategy my -symbols ap,eb,pp -start 2026-08-01 -end 2026-11-01
+
 /tmp/bt ... -json                          # 结果以 JSON 打到 stdout，可直接 | jq
 /tmp/bt ... -report-json out.json          # 结果另存 JSON 文件（文本报告照常打印）
-/tmp/bt ... -out trades.csv                # 逐笔明细 CSV
+/tmp/bt ... -out trades.csv                # 逐笔明细 CSV（symbol 列区分品种）
 ```
 
 完整参数用 `bt -h` 查看。
@@ -74,12 +79,54 @@ bar 与撮合共用同一批原始数据，不存在两个数据源的差异。
 **性能**：单品种 3.8 年（约 1800 万条 tick）首次约 66 秒；合成结果缓存在
 `~/.cache/moon/`，再次回测 28 秒。`-cache ""` 可禁用。
 
+## 多品种组合回测
+
+`-symbols`（或直接调 `moon.RunPortfolio`）跑的是**一个账户、一份策略实例**：
+现金、手续费、保证金占用、手数闸门由所有品种共享。一个品种占用的保证金会
+直接压缩其它品种的可开手数——这是它与「脚本循环跑 N 次 `-symbol`」的本质区别；
+后者是 N 个各自从 `-equity` 起步的独立账户，不是组合。
+
+```go
+cfg := moon.PortfolioConfig{
+    Symbols: []moon.SymbolConfig{
+        {Spec: apSpec, Bars: apBars, Feed: apFeed},
+        {Spec: ebSpec, Bars: ebBars, Feed: ebFeed},
+    },
+    InitEquity: 100000, RiskMoney: 1000, MarginCapPct: 40,
+    BarSeconds: 1800, From: from, To: to,
+}
+res, err := moon.RunPortfolio(strat, cfg)
+```
+
+策略仍是同一个 `Strategy`，用 `c.Symbol()` 区分当前回调属于哪个品种：
+
+```go
+func (s *Spread) OnBar(c moon.Context) {
+    switch c.Symbol() {
+    case "ap":
+        _ = c.History(20)                 // 当前品种（ap）
+    case "eb":
+        ap := c.HistoryOf("ap", 20)       // 其它品种，口径同样是 as-of
+        _ = ap
+    }
+    _ = c.PositionOf("eb")                // 其它品种的净头寸
+}
+```
+
+事件按时间全局排序；同一时刻先收所有 bar、再统一回调 `OnBar`，因此跨品种的
+`HistoryOf` 能看到彼此同一时刻刚收盘的 bar，看不到任何未来数据。
+每个品种保持独立的持仓簿与委托队列，`Trade.Symbol` 标明来源；回合统计仍按
+`(Tag, OpenID)` 走，`OpenID` 在组合内全局唯一。文本报告和 `-json` 都会给出
+分品种拆解（`per_symbol`：腿数/回合/R/净收益/成本）；`-symbols` 只给一个品种
+时仍按组合入口运行，报告形状不变。
+
 ## 提供什么
 
 | 能力 | 入口 |
 |---|---|
 | as-of 回测引擎（撮合/账户/保证金/手续费） | `moon.Run` |
-| tick 级撮合（真实盘口成交） | `Config.Feed` |
+| 多品种组合回测（共享账户） | `moon.RunPortfolio` / `runner -symbols` |
+| tick 级撮合（真实盘口成交） | `Config.Feed` / `SymbolConfig.Feed` |
 | tick 合成 bar | `AggregateTicks`、`TDFeed.BarsFromTicks` |
 | bar 本地缓存 | `TDFeed.BarsCached` |
 | 策略注册表 | `moon.Register` / `moon.New` |
@@ -145,12 +192,21 @@ go test ./...   # 毫秒级
 
 其中 `TestAsofTruncationInvariance` 是**防自欺守门测试**：
 用前一半数据跑，与用全量数据跑但只取前一半时间的成交，必须逐笔一致。
-任何能让策略偷看未来的改动都会让它失败。
+任何能让策略偷看未来的改动都会让它失败。组合回测有对应的
+`TestPortfolioAsofTruncationInvariance`，另外用
+`TestPortfolioHistoryOfAsOf` 守住跨品种 `HistoryOf` 的右端。
 
 ## 已知局限
 
 - **主力连续 tick**：换月处的跳空未剔除，换月附近的分型与 ATR 可能被污染
-- **单品种**：组合级规则（并发上限、同链一仓、资金池）测不了
+- **组合风控仍由策略负责**：引擎共享现金与保证金，但不替你实现「同链只留一仓」、
+  「最多同时持有 N 个品种」这类规则；按 `PositionOf`/`HistoryOf` 自己判断
+- **组合不做跨品种对冲保证金**：保证金逐品种全额相加，套利/锁仓组合的真实
+  保证金优惠没有建模，偏保守（可用 `-margin-cap` 做敏感性对照）
+- **组合日收益的交易日轴**：取各事件 CTP `TradingDay` 的运行最大值（单调递增），
+  日收益按交易日全局归并，不会因品种日历不同而重复计日；该轴与单品种回测
+  （直接使用该品种 `TradingDay`）可能略有差异。开仓归属与平今/平昨始终按
+  **该品种自己**的 `TradingDay` 判断
 - **500ms 精度**：CTP 是快照不是逐笔，盘口排队与毫秒抢单模拟不了；tick 只有 5 档，
   大单冲击成本估不出来
 - 停板拒单、部分成交、申报费均未建模
