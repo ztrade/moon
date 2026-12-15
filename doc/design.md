@@ -326,12 +326,12 @@ bt -dump-spec > specs/specs.json             # 导出内置表作为模板
 
 ## 7. 架构：回测与实盘共用内核
 
-这是命名 `moon`（futures **core**）的理由。目标不是「先做回测，以后再写一套实盘」，
-而是**两端跑同一份策略代码**，只在两个地方分流。
+这是命名 `moon`（futures **core**）的理由。目标不是「先做回测、以后再写一套实盘」，
+而是**两端跑同一份策略代码**，只在两个端口分流。
 
 ```
                   ┌─────────────────────────────┐
-   策略（唯一）    │  Strategy.OnBar(ctx)        │  ← 回测/实盘完全同一份
+   策略（唯一）    │  Strategy.OnTick/OnBar(ctx) │  ← 回测/实盘完全同一份
                   └──────────────┬──────────────┘
                                  │ Context（as-of 视图）
                   ┌──────────────▼──────────────┐
@@ -339,51 +339,100 @@ bt -dump-spec > specs/specs.json             # 导出内置表作为模板
                   └───────┬─────────────┬───────┘
                           │             │
               ┌───────────▼──┐    ┌─────▼────────────┐
-              │  DataFeed    │    │  Broker          │
+              │  TickFeed    │    │  Broker          │
+              │  QuoteFeed   │    │                  │
               ├──────────────┤    ├──────────────────┤
-              │ 历史 tick     │    │ PaperBroker 虚拟  │
-              │ CTP 实时行情  │    │ CTPBroker 真实    │
+              │ 历史 tick     │    │ 回测：内部虚拟撮合  │
+              │ CTP 实时行情  │    │ 实盘：CTPBroker   │
               └──────────────┘    └──────────────────┘
 ```
 
 | 抽象 | 回测实现 | 实盘实现 |
 |---|---|---|
-| `DataFeed` | TDengine tick → `AggregateTicks` → bar 流 | CTP 行情订阅 → 同样的 bar 流 |
-| `Broker` | 本库的 `engine`（虚拟撮合） | CTP 报单/撤单 + 回报驱动仓位 |
+| 行情 | `TickFeed`：TDengine tick → `AggregateTicks` | `QuoteFeed`：`live/ctp.Feed` 订阅 CTP MD → 同口径实时合成 bar |
+| 执行 | `engine` / `portfolioEngine` 内部撮合 | `Broker`：`live/ctp.Broker` 报单/撤单 + 回报驱动仓位 |
+| 策略 | `moon.Run` / `moon.RunPortfolio` | `moon.NewLive` |
 
-`Broker` 目前**还没抽成接口**：`engine` 把「时钟推进 + 虚拟撮合 + 记账」揉在一起。
-接实盘时要把 `execPending` / `tickExits` 拆出去做成 `PaperBroker`，`engine` 只留主循环。
-现在不做是为了避免只有一种实现时就抽象。
+根包 `moon` **不 import cgo**：`LiveEngine` 只依赖 `QuoteFeed` / `Broker`
+接口；CTP 适配器在 `live/ctp`，无界面执行器在 `live/runner`。因此策略仓库
+只跑回测时不需要链接 CTP 动态库，实盘时再装配 `live/ctp` 即可。
 
-### 7.1 ★ 回测与实盘之间有一处语义差异
+### 7.1 实盘引擎做什么
 
-**回测里的止损是引擎代劳的**：用 tick 的买一/卖一或 bar 的 Low/High 判穿价。
-**实盘没有这个东西。** CTP 只能报限价单/市价单，没有交易所层面的条件单，
-所以实盘止损只能是：
+`LiveEngine`（`live_*.go`）复用同一个 `Strategy` 接口与 `Context` 方法：
 
-- 本地监控价格 → 触发 → 报市价/限价平仓单，**滑点由市场决定**；
-- 或开仓同时挂止损限价单，但国内多数柜台对条件单支持不一，且价格已穿越时会挂不上。
+- **启动对账门闩**：`Start` 先消费初始持仓/资金事件，要求 `EventPositions` 与
+  `EventAccount` 都已应用；`Broker` 若实现 `SyncBroker`（CTP 适配器实现）还要求
+  `Synced()` 关闭，全部满足后才启动行情与策略，超时拒绝启动。这样不会在柜台
+  查询回来前按空持仓/初始权益算手数和风控。启动失败会复位 `started/ready` 允许
+  同一引擎重试；对账超时保持柜台连接以继续查询。查询回来的当日历史成交
+  （`EventFills`）只补录历史，不重复改持仓/资金。
+- **保护价持久化**：`LiveConfig.StatePath` 保存本地持仓簿与每笔止损/止盈
+  （原子写 JSON）；重启后在首次柜台持仓快照到达时按实际持仓数量恢复，持仓已
+  被平掉则丢弃旧保护价，不会套到新仓位上。
+- **行情与 bar**：`QuoteFeed` 推来的 tick 按 `Spec.Mult` 已是每手名义价；
+  `liveBarAgg` 用与 `AggregateTicks` 相同的口径逐 tick 合成 bar（成交量增量
+  才参与 OHLC、交易日/负增量重置、首条基准、整周期无成交不产 bar）。
+  `History` 只含已收盘 bar，`OnBar` 时包含刚收盘的那根，`OnTick` 看不到正在
+  形成的 bar——与回测一致。
+- **委托**：`Context.Enter/EnterLimit/ExitPart/ExitAll/Cancel/CancelAll/
+  SetStops` 在回调返回后由引擎统一校验、按风险预算/保证金算手数并发往
+  `Broker`；手数、保证金、手续费、平今/平昨与回测同口径。
+- **本地保护性止损/止盈**：实盘没有交易所条件单。引擎每笔 tick 检查每笔持仓的
+  `stop/target`：触发后用对手价超价 `StopSlipTicks` 跳报限价平仓（保证可成交），
+  未成交按 `StopChaseMs/StopChaseMax/StopChaseMaxSlipTicks` 自动撤单追价；
+  同一合约同一方向只保留一条保护性平仓链，避免重复发单。
+- **持仓/资金对账**：成交先更新本地持仓簿与回合 `Trade`（含手续费、R、出场原因），
+  柜台 `EventPositions/EventAccount` 到达时以柜台为权威重建今昨仓/均价/冻结量，
+  并校准本地持仓。上期所/能源中心平仓按今昨仓自动拆成平今/平昨两笔。
+- **风控**：初始对账完成前不启动策略/风控计算；日内亏损上限、单笔最大手数、单品种持仓上限、报价偏离阈值、单笔亏损
+  （点数或权益比例）、只减仓、止损冷却与单日止损停跑；触发全局风控时停策略、
+  撤全部活动委托并超价平仓。`ReadOnly` 模式只跑行情与策略回调，拒绝任何下单。
+- **行情故障监控**：`FeedEventSource` 把异步订阅被拒/批量失败送入引擎，进入
+  `Snapshot().FeedIssues` 与事件流；`StatusFeed` 报告的连接断开进入
+  `Snapshot().FeedOutage` 并暂停策略、禁止非风控下单；连接正常但单合约
+  `lastTickAt` 超过 `MaxTickAge` 时生成 `Kind=stale` 的故障并禁止该合约开仓，
+  新 tick 到达自动清除；stale 检查按 `TradingSessionStart` 只在品种交易时段内计时
+  （商品日盘/夜盘、CFFEX 与国债时段、周末均排除，进入休市即清除 stale 状态，不会
+  在午休/收盘/夜盘结束时误触发风控）。连接断开与订阅失败的超时风控同样只在持仓
+  合约的交易时段内累计，休市不累计且开盘后重新获得 `FeedFailureTimeout` 宽限；
+  各类故障持续超过 `FeedFailureTimeout` 且有持仓时触发全局
+  风控。订阅失败按 `FeedRetryDelay` 指数退避重试；非风控委托校验 `MaxTickAge`
+  报价新鲜度。风控/全平登记到 `ForceChase` 待平仓链：行情异常/报价过期时不使用
+  缓存价报单，恢复后按新 tick 报单并自动撤单追价。
+- **盯盘/监控边界**：界面/告警只读 `LiveEngine.Snapshot()`（行情、K 线、持仓、
+  委托、成交、回合、资金、风控、信号、日志）或消费 `LiveEngine.Events()`；
+  手动干预走 `PlaceManualOrder/ManualTrade/CancelOrder/FlattenAll/SetStops/
+  SetReduceOnly/TriggerRiskStop/ResetRisk`。交易状态在引擎内，界面可替换/无界面。
 
-⇒ **回测的止损成交价偏乐观**。实盘应按「触发价 + 若干 tick 滑点」预期，
+### 7.2 ★ 回测与实盘之间仍有一处语义差异
+
+**回测里的止损是引擎用 tick 盘的买一/卖一或 bar 极值瞬间成交的**；
+**实盘止损是本地盯 tick 后报对手价超价限价单**，还要经历撤单/追价与市场滑点。
+⇒ 回测的止损成交价仍偏乐观。实盘应按「触发价 + 若干 tick 滑点」预期，
 并在回测里用 `-fee-mult` 把滑点折进成本做敏感性对照。
 
-### 7.2 实盘还要补的三件事（不在当前范围）
+### 7.3 已经补齐的实盘问题
 
-1. **交易日历与夜盘归属**：本库已有（`TradingDay` / `FlatWindow`），实盘可直接复用。
-2. **持仓与权益对账**：CTP 的持仓/资金是权威源，`Broker` 必须每轮从柜台拉取并与本地
-   记录比对，不一致时以柜台为准（本库的 `Position` 只是缓存）。
-3. **断线重连与重复报单**：状态恢复与报单幂等属于实盘专属问题，需在 `CTPBroker` 里处理。
+1. **交易日历与夜盘归属**：复用 `TradingDay` / `FlatWindow` / `OpenBlackout`；
+   实盘引擎每次 tick 滚动交易日并重置止损冷却与单日止损计数。
+2. **持仓与权益对账**：`Broker` 每 3 秒查询持仓/资金（CTP 适配器），
+   柜台回报权威覆盖本地缓存。
+3. **断线重连与重复报单**：CTP MD/TD 适配器沿用 supermoon 的重连、重新认证/
+   登录/结算确认/订阅与查询对账；委托有本地 `ClientID`/`OrderRef` 映射，
+   撤单在 -25 时尝试多种柜台匹配方式；重启后查询当日委托/成交去重恢复。
+4. **盯盘结合**：`Snapshot()/Events()` 与手动方法构成稳定边界，盯盘程序（如
+   supermoon 风格 GUI）可直接把它当作交易后端；`live/runner` 提供无界面模式。
 
-### 7.3 现在能做什么
+### 7.4 现在能做什么
 
 | 场景 | 能做吗 |
 |---|---|
 | 验证策略有没有 edge | 能（tick 级） |
 | 参数扫描 / 消融 | 能（`-param` 改参数，脚本循环品种） |
-| 盘中算信号、只读不下单 | 能（补实时 `DataFeed` 即可） |
-| 自动实盘下单 | 不能，需先抽 `Broker` + 写 `CTPBroker` |
-
----
+| 盘中算信号、只读不下单 | 能（`LiveConfig.ReadOnly` 或 `live/runner -readonly`） |
+| 自动实盘下单（CTP） | 能（`moon.NewLive` + `live/ctp`，或 `live/runner`） |
+| 和盯盘界面共用同一交易后端 | 能（`LiveEngine.Events()/Snapshot()` + 手动 API） |
 
 ## 8. 已知局限（不要当成已解决）
 
@@ -405,6 +454,14 @@ bt -dump-spec > specs/specs.json             # 导出内置表作为模板
 5. **手续费只到交易所标准**，公司加收未全列，成本偏乐观。
 6. **无交易日历校验**：依赖数据本身没有 bar 来跳过非交易日。
 7. **策略侧 O(n²)**：每根 bar 重算 1500 根结构，长区间回测的剩余时间主要花在这里。
+8. **实盘保护性止损不是交易所条件单**：本地盯 tick 触发后报对手价超价限价单，
+   真实滑点/拒单/部分成交由市场决定；回测止损价仍偏乐观，必须做敏感性对照。
+9. **实盘只管理配置合约**：`EventPositions` 里未配置的合约当前不纳入本地持仓簿/平仓；
+   若账户可能同时有其它合约持仓，应把它们也写进 `LiveConfig.Symbols` 或先人工平掉。
+10. **stale 监控无节假日日历**：按商品/CFFEX 交易时段与周末排除休市，但无法仅凭时间
+    识别法定节假日；节假日休市请勿保持实盘引擎空跑（或自行在策略/停机流程处理）。
+11. **实盘历史预热可选**：`LiveConfig.History` 接口可注入自定义 `HistorySource`；
+    `live/runner` 已内置 HTTP 历史 K 线源（`history_url`），未配置时由策略按实时 bar 预热。
 
 ---
 
@@ -437,5 +494,34 @@ bt -dump-spec > specs/specs.json             # 导出内置表作为模板
 | `TestPortfolioFeedErrorStops` | 任一品种数据源失败立即中止 |
 | `TestPortfolioDeterministic` | 相同输入逐笔一致 |
 | `TestTDFeedProbe` | 真实 TDengine 连通与时间口径（无库时跳过） |
+| `TestLiveOrderFlowAndStop` | 实盘下单、成交入账、本地止损触发对手价平仓、R/手续费 |
+| `TestLiveBarAggregationAndHistory` | 实盘流式 bar 与回测 `AggregateTicks` 同口径、OnBar/History as-of |
+| `TestLiveShfeCloseSplitsTodayYesterday` | 实盘上期所平仓按今/昨仓拆单 |
+| `TestLiveReadOnlyAndRiskRejectOpen` | 只读模式与单笔手数风控拒单 |
+| `TestLiveReconcilePositionAndLimits` | 柜台持仓对账、可平量校验、止损线同步 |
+| `TestLiveCancelOrder` | 策略撤单与已结束委托幂等 |
+| `TestLiveSignalAndPartialTarget` | 盯盘信号、半仓止盈只平一次 |
+| `TestLiveDailyLossRiskFlattens` | 日内亏损风控停策略并平仓 |
+| `TestLiveFlatWindowBlocksAndForces` | 强平窗口禁开与强制平仓 |
+| `TestLiveStopCooldownBlocksReopen` | 止损冷却禁止重新开仓 |
+| `TestLiveChasePendingExit` | 保护性平仓未成交撤单追价 |
+| `TestLiveStartAndStopWithEvents` | 实盘 Start/Stop 生命周期与资源关闭 |
+| `TestLiveWaitsForInitialSyncBeforeTrading` | 初始持仓/资金对账完成前不启动行情与策略、不绕过持仓风控 |
+| `TestLiveSyncTimeoutFailsStart` | 初始对账超时拒绝启动且不启动行情 |
+| `TestLiveRestoresStopsAfterRestart` | 重启后恢复保护价/持仓笔，持仓已平则丢弃旧保护价 |
+| `TestLiveHistoricalFillsReplayDoesNotChangePosition` | 历史成交回放只补录历史不改持仓 |
+| `TestLiveWaitsForInitialStateOnNonSyncBroker` | 未实现 SyncBroker 的自定义柜台也须等持仓/资金事件后才启动行情 |
+| `TestLiveStartRetryAfterSyncTimeout` | 对账超时后可重试且不关闭柜台连接 |
+| `TestLiveStartRetryAfterBrokerOrFeedFailure` | 柜台或行情启动失败后可重试同一引擎 |
+| `TestLiveFeedIssueBlocksOpenRetriesAndResolves` | 订阅失败可观察、自动重试、禁止开仓与恢复清除 |
+| `TestLiveFeedIssueTimeoutTriggersRiskWithPosition` | 有持仓合约订阅异常超时触发风控平仓 |
+| `TestLiveDisconnectPausesStrategyBlocksOrdersAndStaleQuote` | 断线暂停策略/拒单、恢复继续、过期报价拒单 |
+| `TestLiveDisconnectTimeoutTriggersRiskWithPosition` | 断线超时有持仓触发风控、恢复后自动追价平仓 |
+| `TestLiveStaleSymbolDetectedAndRiskStopped` | 单合约行情停止更新检测、超时风控与恢复追价 |
+| `TestLiveStaleSymbolIssueBlocksOpenAndClearsOnTick` | 单合约行情过期禁止开仓、新 tick 清除故障 |
+| `TestLiveStaleMonitorRespectsTradingSessions` | 午休/收盘/夜盘结束/开盘重新计时不产生 stale 误判 |
+| `TestTradingSessionWindows` | 商品/CFFEX/国债/夜盘/周末交易时段口径 |
+| `TestLiveOutageTimeoutRespectsTradingSessions` | 休市断线不触发风控，开盘恢复后重新计时 |
+| `TestLiveSubscriptionIssueTimeoutRespectsTradingSessions` | 休市订阅异常不触发风控，开盘恢复后重新计时 |
 
 验收标准：`go test ./...` 全绿；同一区间重复回测结果逐位一致。

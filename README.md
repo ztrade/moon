@@ -6,7 +6,8 @@
 名字取自 `supermoon`（实盘盯盘程序）——moon 是它下面的内核层：
 moon 只描述「市场怎么运作」，盯盘、信号、下单这些属于上层应用。
 
-当前状态：**历史回测与参数扫描可用**；实盘接入见 [doc/design.md](doc/design.md) §7。
+当前状态：**历史回测、参数扫描与 CTP 实盘可用**。实盘与回测共用同一个
+`Strategy`；本地止损/止盈、风控、追价与持仓/资金对账见 [doc/design.md](doc/design.md) §7。
 
 ## 为什么需要专门的期货内核
 
@@ -32,6 +33,8 @@ moon 只描述「市场怎么运作」，盯盘、信号、下单这些属于上
 | **交易时间感知** | 交易日归属、夜盘、时段结束前强平、开盘禁入窗口 |
 | **逐笔可核** | 每笔留痕：成交价、止损位、R、出场原因、手续费 |
 | **组合共享账户** | 多品种事件全局排序，现金/保证金跨品种共享，跨品种 as-of 视图 |
+| **回测/实盘同内核** | `LiveEngine` 复用同一个 `Strategy` / `Context`；只在 `QuoteFeed` 与 `Broker` 两个端口分流 |
+| **盯盘与交易解耦** | `LiveEngine` 的 `Snapshot()/Events()` 给界面/告警，手动下单/撤单/平仓/改止损通过导出方法；可无界面独立运行 |
 
 ## 仓库边界
 
@@ -43,7 +46,7 @@ cmd/bt (策略仓库)  →  mystrat (策略仓库)  →  moon (本仓库)
 ```
 
 框架永不 import 策略。这样框架的 API 一旦稳定就能冻结，加策略不必动框架。
-框架逻辑约 **5.8k 行**（测试另计），`go test` 毫秒级全绿。
+框架逻辑约 **8k 行**（测试另计），`go test` 毫秒级全绿。
 
 ## 用法
 
@@ -120,18 +123,116 @@ func (s *Spread) OnBar(c moon.Context) {
 分品种拆解（`per_symbol`：腿数/回合/R/净收益/成本）；`-symbols` 只给一个品种
 时仍按组合入口运行，报告形状不变。
 
+## 实盘交易（CTP）
+
+实盘引擎在根包 `moon`，只依赖 `QuoteFeed` / `Broker` 两个接口；CTP 的
+cgo 适配器单独放在 `live/ctp`，因此策略仓库执行回测时不需要链接 CTP 动态库。
+策略仍然是同一个 `Strategy`（`OnTick`/`OnBar` 与 `Context` 完全一致）。
+
+最小装配：
+
+```go
+feed := ctp.NewFeed(ctpCfg, ctpSymbols)
+br := ctp.NewBroker(ctpCfg, ctpSymbols)
+eng, err := moon.NewLive(strat, moon.LiveConfig{
+    Symbols: []moon.LiveSymbol{{
+        Key: "rb", Symbol: "rb2605", Exchange: "SHFE",
+        Spec: rbSpec, Contract: "rb2605", TickSize: 10, // 10 = 原始 tick 1 × 乘数 10
+    }},
+    Feed: feed, Broker: br,
+    BarSeconds: 60, InitEquity: 100000, RiskMoney: 1000,
+    Risk: moon.LiveRisk{MaxOrderQty: 5, StopSlipTicks: 3, StopChaseMs: 500, StopChaseMax: 10},
+})
+```
+
+实盘行为要点：
+
+- `Start` 会先消费并应用初始持仓/资金快照，再启动行情与策略，避免对账完成前
+  按空持仓/初始权益计算手数和风控；若 `Broker` 实现 `moon.SyncBroker` 还会等其
+  同步信号，否则至少要求先收到 `EventPositions` 与 `EventAccount`（超时拒绝启动）。
+  启动失败（柜台/行情启动失败、对账超时）会复位内部状态，允许同一引擎重试；
+  对账超时不会关闭柜台连接，柜台查询可继续并在重试时完成。
+- 行情由 `Feed` 推送，bar 按与回测相同的口径（只在成交量增加时参与 OHLC、
+  交易日/负增量重置）实时合成；`History` 只含已收盘 bar。
+- `Context.Enter/EnterLimit/ExitPart/ExitAll/Cancel/SetStops` 会转成真实委托；
+  手数仍按 `RiskMoney` / `MaxLots` / `MarginCapPct` 计算，价格统一为每手名义价。
+- 实盘没有交易所条件单：策略的止损/止盈由引擎盯 tick，触发后按对手价超价
+  `StopSlipTicks` 跳报限价平仓，未成交按 `StopChaseMs` 撤单追价；
+  上期所/能源中心按今昨仓自动拆平今/平昨。
+- 持仓/资金以 `Broker` 回报为准；本地按成交维护持仓簿、手续费与回合 `Trade`，
+  风控支持日内亏损/单笔亏损/最大持仓/单笔手数/偏离价/只减仓/止损冷却/单日止损停跑。
+- 配置 `StatePath` 后，本地持仓簿与保护性止损/止盈原子写入 JSON，重启时在首次
+  柜台持仓快照到达后恢复；若停机期间持仓已平掉，旧保护价会被丢弃。未配置时启动日志
+  会告警。`live/runner` 默认写入 `moon-live-state.json`（`state_file`）。
+- 柜台查询回来的当日历史成交（`EventFills`）只补录成交/委托历史，不会作为新成交
+  重复改持仓/资金；实时成交走 `EventFill`。
+- 行情源可提供 `FeedEvents()`（`moon.FeedEventSource`，CTP 已实现）：异步订阅被拒
+  或批量订阅失败进入 `Snapshot().FeedIssues` 与 `LiveEventFeedIssue/FeedResolved`
+  事件；引擎自动按 `FeedRetryDelay` 指数退避重试订阅，失败期间禁止该合约开仓；
+  异常持续超过 `FeedFailureTimeout`（默认 5s）且该合约有持仓时停止策略并触发风控平仓。
+- `StatusFeed` 报告行情连接断开时同样进入行情故障状态：`Snapshot().FeedOutage`、
+  `LiveEventFeedIssue/FeedResolved`，暂停策略、禁止非风控下单；订阅失败/连接断开的
+  超时风控只在持仓合约的交易时段内累计，休市时段不触发并在重新开盘后重新获得
+  `FeedFailureTimeout` 宽限。所有非风控委托校验最新 tick 新鲜度（`MaxTickAge`，默认 5s），
+  拒绝使用缓存/过期报价。
+- 引擎还逐个合约检查 `lastTickAt`：仅在品种自身交易时段内检查（商品日盘三段的
+  10:15/11:30/13:30 休市、21:00-NightEnd 夜盘、CFFEX 09:30/13:00 及国债 15:15、
+  周末；各合约按自己的 `Spec.Exchange/Spec.DayEnd/Spec.NightEnd` 判断），连接正常但
+  某合约超过 `MaxTickAge` 无新 tick 时生成 `Kind=stale` 的 `FeedIssues` 并禁止该合约
+  开仓，持续超时且有持仓同样触发风控；新 tick 到达或进入休市自动清除，不会在午休/
+  收盘/夜盘结束时误平仓。风控/手动全平不再用缓存价立即报单，而是登记待追价平仓链
+  （`ForceChase`），行情恢复收到新鲜 tick 后自动报单/撤单追价。
+- 盯盘/界面只读 `eng.Snapshot()` 或消费 `eng.Events()`，并通过
+  `PlaceManualOrder` / `ManualTrade` / `CancelOrder` / `FlattenAll` /
+  `SetStops` / `SetReduceOnly` / `TriggerRiskStop` / `ResetRisk` 干预；
+  `ReadOnly: true` 时只跑行情与策略、不发任何单。
+
+策略仓库若只需要无界面独立运行，添加一个可执行器：
+
+```go
+package main
+
+import (
+    liverunner "github.com/ztrade/moon/live/runner"
+    _ "example.com/mystrat"
+)
+
+func main() { liverunner.Main() }
+```
+
+```bash
+cp moon-live.example.json moon-live.json
+# 填写 ctp 账号、symbols、strategy、risk 等
+/tmp/moonlive -config moon-live.json
+```
+
+`live/runner` 可选配置 `history_url` 指向 CTP K 线服务（与 supermoon 相同，
+返回的原始报价会按合约乘数换算为每手名义价）用于启动预热；`state_file` 默认
+`moon-live-state.json` 用于重启恢复保护价，`sync_timeout_seconds` 默认 30 秒。
+`live/ctp` 需要 cgo/g++ 与 CTP Linux64 动态库（由 `github.com/ztrade/ctp` 自带，
+与 supermoon 相同）：
+
+```bash
+export CGO_LDFLAGS_ALLOW='-l:.*'   # Go 1.27 cgo 安全检查放行 -l:*.so
+export LD_LIBRARY_PATH="$(go list -m -f '{{.Dir}}' github.com/ztrade/ctp)/libs/linux64"
+```
+
 ## 提供什么
 
 | 能力 | 入口 |
 |---|---|
 | as-of 回测引擎（撮合/账户/保证金/手续费） | `moon.Run` |
 | 多品种组合回测（共享账户） | `moon.RunPortfolio` / `runner -symbols` |
+| 实盘引擎（同一 `Strategy`，本地止损/风控/对账） | `moon.NewLive` |
+| CTP 行情/交易适配器（价格量纲换算） | `moon/live/ctp` |
+| 无界面实盘执行器 / HTTP 历史预热 | `moon/live/runner` / `moon/live/history` |
+| 盯盘事件流/状态快照/手动干预 | `LiveEngine.Events/Snapshot` 及 `LiveEngine` 方法 |
 | tick 级撮合（真实盘口成交） | `Config.Feed` / `SymbolConfig.Feed` |
 | tick 合成 bar | `AggregateTicks`、`TDFeed.BarsFromTicks` |
 | bar 本地缓存 | `TDFeed.BarsCached` |
 | 策略注册表 | `moon.Register` / `moon.New` |
 | 品种元数据（可外部覆盖） | `moon.RegisterSpec` / `moon.LookupSpec` / `LoadSpecFile` |
-| 通用 CLI | `runner.Main` |
+| 通用 CLI | `runner.Main`（回测）/ `live/runner.Main`（实盘） |
 | 统计（R/胜率/t/前后半） | `moon.Stats` |
 
 ## 新仓库里怎么写一个策略
@@ -195,9 +296,17 @@ go test ./...   # 毫秒级
 任何能让策略偷看未来的改动都会让它失败。组合回测有对应的
 `TestPortfolioAsofTruncationInvariance`，另外用
 `TestPortfolioHistoryOfAsOf` 守住跨品种 `HistoryOf` 的右端。
+实盘引擎用 `live_test.go` 的假行情/假柜台覆盖下单、成交入账、本地止损/止盈、
+今昨仓拆单、风控、冷却与追价（`TestLive*`）。
 
 ## 已知局限
 
+- **实盘止损是本地触发**：回测里止损按盘口瞬间成交，实盘要先由引擎看到 tick 再发
+  对手价限价单，滑点、拒单与部分成交由市场决定；回测结论仍需做滑点/费率敏感性对照
+- **实盘不做本地撮合**：委托状态/成交/持仓/资金以 CTP 回报和定时查询（约 3 秒）为准；
+  `live/runner` 可通过 `history_url` 配置 HTTP 历史 K 线预热；自定义源可用 `LiveConfig.History` 注入
+- **CTP 适配器依赖 cgo**：`live/ctp` 需要 g++ 与 Linux64 动态库，纯回测只 import 根包
+  不触发 cgo；盯盘界面应消费 `LiveEngine.Events()/Snapshot()` 而不是直接复用 CTP 适配器
 - **主力连续 tick**：换月处的跳空未剔除，换月附近的分型与 ATR 可能被污染
 - **组合风控仍由策略负责**：引擎共享现金与保证金，但不替你实现「同链只留一仓」、
   「最多同时持有 N 个品种」这类规则；按 `PositionOf`/`HistoryOf` 自己判断
@@ -213,4 +322,4 @@ go test ./...   # 毫秒级
 - 手续费只到交易所标准，公司加收未全列，成本偏乐观
 - 不建模涨跌停拒单与申报费
 
-完整清单见 [doc/design.md](doc/design.md) §6。
+完整清单见 [doc/design.md](doc/design.md) §8。

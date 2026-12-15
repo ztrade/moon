@@ -1,0 +1,65 @@
+{
+  "strategy": "your_strategy",
+  "symbols": [
+    {
+      "key": "rb",
+      "symbol": "rb2605",
+      "exchange": "SHFE",
+      "tick_size": 1
+    },
+    {
+      "key": "au",
+      "symbol": "au2606",
+      "exchange": "SHFE",
+      "tick_size": 0.02
+    }
+  ],
+  "bar_seconds": 60,
+  "history_url": "",
+  "state_file": "moon-live-state.json",
+  "sync_timeout_seconds": 30,
+  "feed_retry_delay_seconds": 1,
+  "feed_failure_timeout_seconds": 5,
+  "max_tick_age_seconds": 5,
+  "history_limit": 5000,
+  "init_equity": 1000000,
+  "risk_money": 1000,
+  "max_lots": 0,
+  "margin_cap_pct": 40,
+  "fee_mult": 1,
+  "flat_before": 30,
+  "target_frac": 1,
+  "read_only": false,
+  "verbose": false,
+  "param": {},
+  "risk": {
+    "max_daily_loss_pct": 0.02,
+    "max_position": 20,
+    "symbol_max_positions": {},
+    "max_order_qty": 10,
+    "max_price_dev_pct": 3,
+    "max_loss_pct": 0.01,
+    "max_loss_points": 0,
+    "manual_stop_cooldown_min": 5,
+    "strategy_stop_cooldown_min": 5,
+    "strategy_max_daily_stops": 3,
+    "stop_slip_ticks": 3,
+    "stop_chase_ms": 500,
+    "stop_chase_max": 10,
+    "stop_chase_max_slip_ticks": 20,
+    "reduce_only": false
+  },
+  "ctp": {
+    "md_front": "tcp://180.168.146.187:10131",
+    "td_front": "tcp://180.168.146.187:10130",
+    "broker_id": "9999",
+    "user_id": "your_simnow_user",
+    "password": "your_simnow_password",
+    "app_id": "your_app_id",
+    "auth_code": "your_auth_code",
+    "flow_path": "./ctp-flow",
+    "use_udp": false,
+    "multicast": false,
+    "production": true
+  }
+}

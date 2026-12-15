@@ -1,6 +1,6 @@
 ---
 name: moon-strategy
-description: 使用 moon（Go 国内商品期货 tick 级交易/回测内核）编写策略、跑回测、解读结果。当任务涉及 github.com/ztrade/moon、实现 moon.Strategy、用 runner.Main 编译 bt 执行回测、单品种 -symbol 或多品种组合 -symbols/RunPortfolio（共享账户）、TDFeed/AggregateTicks 合成 bar、品种 spec 或 Trade/Stats 统计时使用。只覆盖回测，实盘 CTP 尚未实现。
+description: 使用 moon（Go 国内商品期货 tick 级交易/回测/实盘内核）编写策略、跑回测、解读结果或接 CTP 实盘。当任务涉及 github.com/ztrade/moon、实现 moon.Strategy、用 runner.Main 编译 bt 执行回测、单品种 -symbol 或多品种组合 -symbols/RunPortfolio（共享账户）、TDFeed/AggregateTicks 合成 bar、品种 spec、Trade/Stats 统计，或用 moon.NewLive / live/ctp / live/runner 做实盘/盯盘集成时使用。
 ---
 
 # moon 使用 Skill
@@ -11,10 +11,95 @@ description: 使用 moon（Go 国内商品期货 tick 级交易/回测内核）�
   module（例如 `example.com/mystrat`），可执行器 `cmd/bt` 由策略侧装配。
 - 依赖方向固定：`cmd/bt → 策略 module → moon`。不要在 moon 里加策略，
   也不要在策略里复制撮合/账户/成本逻辑。
-- **当前只有回测**：`Broker` / `CTPBroker` 尚未实现。不要生成实盘下单、
-  CTP 登录、自动交易代码，也不要声称“改个数据源就能实盘”。
+- **回测与实盘共用内核**：回测入口是 `moon.Run` / `moon.RunPortfolio`；
+  实盘入口是根包 `moon.NewLive`（纯 Go，只依赖 `QuoteFeed` / `Broker` 接口），
+  CTP 适配器在 `github.com/ztrade/moon/live/ctp`，无界面执行器在
+  `github.com/ztrade/moon/live/runner`。
+- **实盘不是回测撮合**：委托发往真实 `Broker`，止损/止盈由引擎本地盯 tick
+  触发后按对手价超价发限价平仓单并追价；持仓/资金以柜台回报为准。
 - as-of 由 `Context` 的类型保证：策略只能通过 `History(n)` 看已收盘数据。
   不要绕过它去读 `Config.Bars` 或全量历史。
+
+## 实盘模式（CTP）
+
+实盘复用同一个 `Strategy` 与 `Context`（`History/HistoryOf/Tick/Position/
+PositionOf/Equity/Enter/EnterLimit/ExitPart/ExitAll/Cancel/SetStops/Log/Signal`）。
+
+### 作为库嵌入盯盘/交易程序
+
+```go
+feed := ctp.NewFeed(ctpCfg, ctpSymbols)   // moon/live/ctp
+br := ctp.NewBroker(ctpCfg, ctpSymbols)
+eng, err := moon.NewLive(strat, moon.LiveConfig{
+    Symbols: []moon.LiveSymbol{{
+        Key: "rb", Symbol: "rb2605", Exchange: "SHFE",
+        Spec: rbSpec, Contract: "rb2605",
+        TickSize: 10, // moon 每手名义价量纲 = 原始 tick × Spec.Mult
+    }},
+    Feed: feed, Broker: br,
+    BarSeconds: 60, InitEquity: 100000, RiskMoney: 1000, MaxLots: 0,
+    Risk: moon.LiveRisk{MaxOrderQty: 5, MaxDailyLossPct: 0.02,
+        StopSlipTicks: 3, StopChaseMs: 500, StopChaseMax: 10},
+})
+eng.Start(ctx)
+```
+
+- 盯盘/告警只读 `eng.Snapshot()` 或消费 `eng.Events()`（通道满会丢弃，不能阻塞交易循环）；
+  策略 `c.Signal(...)` 会出现在快照 `Signals` 与事件流里。
+- 手动干预：`PlaceManualOrder` / `ManualTrade` / `CancelOrder` / `FlattenAll` /
+  `SetStops` / `SetReduceOnly` / `TriggerRiskStop` / `ResetRisk` / `SetStrategyEnabled`。
+- `ReadOnly: true` 只跑行情与策略回调，拒绝任何下单。
+- `LiveConfig.History`（`moon.HistorySource`）可在启动前注入历史 bar 预热。
+- `Start` 会等初始持仓/资金对账完成才启动行情/策略：未实现 `moon.SyncBroker`
+  的柜台也必须先推送 `EventPositions` 与 `EventAccount`；`SyncBroker`（CTP 已实现）
+  还要求 `Synced()` 关闭。`SyncTimeout` 默认 30s，超时拒绝启动；启动失败会复位
+  状态以便同一引擎重试，对账超时不会关闭柜台连接。
+- `LiveConfig.StatePath` 持久化本地持仓簿与保护性止损/止盈，重启后按柜台持仓
+  恢复；持仓已平则丢弃旧保护价。未配置时启动日志告警。
+
+### 无界面独立运行
+
+```go
+package main
+
+import (
+    liverunner "github.com/ztrade/moon/live/runner"
+    _ "example.com/mystrat"
+)
+
+func main() { liverunner.Main() }
+```
+
+```bash
+/tmp/moonlive -config moon-live.json
+/tmp/moonlive -config moon-live.json -readonly -verbose
+```
+
+配置模板见仓库 `moon-live.example.json`；`history_url` 可配置 HTTP 历史 K 线预热
+（`live/history.NewHTTP`，返回原始报价会按乘数换算）；`state_file` 默认
+`moon-live-state.json` 保存重启恢复所需的保护价；`sync_timeout_seconds` 默认 30。`symbols[].tick_size` 填交易所原始
+最小变动价位，runner 会按品种乘数换算；`risk` 字段名见示例。`live/ctp` 需要
+cgo/g++ 与 CTP Linux64 动态库，`go env -w CGO_LDFLAGS_ALLOW='-l:.*'`，运行时
+设置 `LD_LIBRARY_PATH`（与 supermoon 相同）。
+
+实盘语义要点：
+
+- 价格量纲仍是每手名义价；CTP 适配器在边界按 `Symbol.Multiplier` 与原始报价互转。
+- 本地保护性止损/止盈按 `StopSlipTicks` 超价报限价平仓；未成交按
+  `StopChaseMs/StopChaseMax/StopChaseMaxSlipTicks` 撤单追价。
+- 上期所/能源中心平仓按持仓今昨仓自动拆平今/平昨。
+- 风控：日内亏损/单笔亏损/单笔手数/持仓上限/偏离价/只减仓/止损冷却/单日止损停跑；
+  风控触发后停策略、撤活动委托并平仓。
+- **实盘只管理配置的合约**：账户里未在 `Symbols` 配置的持仓不会被引擎平掉。
+- 柜台查询的当日历史成交只补录历史，不会重复改持仓/资金；实时成交走 `EventFill`。
+- 行情源实现 `FeedEventSource`（CTP 已实现）时，异步订阅被拒会进入 `FeedIssues`
+  和 `FeedIssue/FeedResolved` 事件；引擎按 `FeedRetryDelay` 自动重试、失败期间禁止
+  该合约开仓，持续超过 `FeedFailureTimeout` 且有持仓时停止策略并触发风控平仓。
+- `StatusFeed` 报告断线时进入 `FeedOutage`：暂停策略、禁止非风控下单；非风控下单
+  按 `MaxTickAge` 拒绝过期缓存报价。订阅失败/断线/单合约 `lastTickAt` 过期
+  （`Kind=stale`）的超时风控都只在对应品种交易时段内计时，午休/收盘/夜盘结束/
+  周末不累计且开盘后重新获得 `FeedFailureTimeout` 宽限，不会误平跨时段持仓；
+  风控/全平登记 `ForceChase` 待平仓链，行情恢复后自动报单追价。
 
 ## 新增一个策略
 
@@ -191,6 +276,9 @@ tick，所以运行前必须有可访问的 TDengine（或用自定义 `TickFeed
 | `moon.FillDefaults` | 用 `ParamSpec` 补齐参数默认值 |
 | `moon.Run(strategy, Config)` | 单品种回测，返回 `*Result` |
 | `moon.RunPortfolio(strategy, PortfolioConfig)` | 多品种组合回测（共享账户），返回 `*Result` |
+| `moon.NewLive(strategy, LiveConfig)` | 实盘引擎（同一 `Strategy`；行情/交易通道注入） |
+| `live/ctp.NewFeed / NewBroker` | CTP MD/TD 适配器（每手名义价换算） |
+| `live/runner.Main` | 无界面实盘执行器 |
 | `Context.History(n)` | 当前品种最近 n 根已收盘 bar（返回副本） |
 | `Context.HistoryOf(symbol, n)` | 指定品种最近 n 根已收盘 bar（as-of，跨品种比较用） |
 | `Context.Symbol() / Symbols()` | 当前回调品种 / 本次回测品种全集 |
@@ -198,6 +286,7 @@ tick，所以运行前必须有可访问的 TDengine（或用自定义 `TickFeed
 | `Context.Enter / EnterLimit` | 当前品种市价 / 限价开仓（必须给 stop） |
 | `Context.ExitPart / ExitAll` | 当前品种部分 / 全部平仓 |
 | `Context.SetStops(stop, target)` | 修改当前品种持仓止损止盈；传 0 表示取消 |
+| `Context.Signal(format, args...)` | 产生盯盘信号（实盘进事件流/快照；回测 Verbose 打印） |
 | `Context.Cancel / CancelAll` | 按 ID 撤销（可跨品种）/ 撤销当前品种全部未成交委托 |
 | `Context.Position / PositionOf / Equity / Now / Log` | 当前品种持仓 / 指定品种持仓 / 组合权益 / 时间 / 日志 |
 | `moon.AggregateTicks(ticks, periodSec)` | tick 合成 bar |
@@ -261,7 +350,9 @@ tick，所以运行前必须有可访问的 TDengine（或用自定义 `TickFeed
 4. 至少给一条 `go build` 和一条可直接执行的 `bt` 回测命令；单品种用 `-symbol`，
    组合用 `-symbols`。不要编造 runner 不存在的参数（例如 `-fill`）。
 5. 只使用 `Context` 暴露的数据与下单方法；不要访问未来数据。
-6. 用户要实盘/自动交易时，明确说明 `Broker`/`CTPBroker` 未实现，只给回测方案。
+6. 用户要实盘/自动交易时：可给 `moon.LiveConfig` + `live/ctp`/`live/runner` 装配
+   示例，并明确提示本地止损追价、合约范围、cgo/动态库要求与回测滑点差异；
+   不要让策略直接调用 CTP API，也不要绕过 `Context` 下单。
 
 解释结果时：优先建议 `-json` / `-report-json` / `-out` 做机读，再按上面的口径
 报告毛 R、净收益/风险、前后半、成本占比与已知局限。

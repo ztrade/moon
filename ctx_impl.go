@@ -198,6 +198,13 @@ func (c *ctxImpl) SetStops(stop, target float64) {
 	}
 }
 
+func (c *ctxImpl) Signal(format string, args ...any) {
+	if !c.e.cfg.Verbose {
+		return
+	}
+	fmt.Printf("[signal] "+format+"\n", args...)
+}
+
 func (c *ctxImpl) Log(format string, args ...any) {
 	if !c.e.cfg.Verbose {
 		return

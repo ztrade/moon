@@ -86,6 +86,10 @@ type Context interface {
 	// SetStops 修改当前品种持仓的止损/止盈（0 表示取消该项）。
 	SetStops(stop, target float64)
 
-	// Log 写一行日志（受 Verbose 控制）。
+	// Signal 产生一条盯盘信号：回测在 Verbose 下打印，实盘会写入
+	// 事件流与监控快照，供界面/告警消费，不直接下单。
+	Signal(format string, args ...any)
+
+	// Log 写一行日志（回测受 Verbose 控制；实盘写入日志/事件流）。
 	Log(format string, args ...any)
 }

@@ -55,6 +55,7 @@ type Context interface {
 	CancelAll() int
 
 	SetStops(stop, target float64)
+	Signal(format string, args ...any)
 	Log(format string, args ...any)
 }
 ```
@@ -456,3 +457,60 @@ res, err := moon.RunPortfolio(strategy, moon.PortfolioConfig{
 
 组合里策略通过 `c.Symbol()` 区分回调；`HistoryOf/PositionOf` 看其它品种。
 同一时刻的 bar 收盘会先全部落定再回调 `OnBar`，所以跨品种历史是同步的。
+
+## 9. 实盘（live）API 速查
+
+根包 `moon` 保持纯 Go，实盘引擎通过两个接口注入行情与交易通道：
+
+```go
+type QuoteFeed interface {
+    Name() string
+    Start(ctx context.Context, out chan<- Tick) error
+    Close() error
+}
+type Broker interface {
+    Name() string
+    Start(ctx context.Context) error
+    Close() error
+    PlaceOrder(OrderRequest) error
+    CancelOrder(clientID string) error
+    Events() <-chan BrokerEvent
+}
+```
+
+- `moon.NewLive(strategy Strategy, cfg LiveConfig) (*LiveEngine, error)`
+  - `LiveConfig.Symbols []LiveSymbol`：`Key` 是 `c.Symbol()`，`Symbol` 是柜台合约，
+    `Spec` 口径同回测，`TickSize` 是 moon 每手名义价量纲（原始 tick × `Spec.Mult`）。
+  - `Feed` / `Broker` / 可选 `History`；`ReadOnly` 只读盯盘；其余风险/手数参数与
+    `Config` 同口径，`Risk LiveRisk` 控制实盘风控。
+  - `StatePath` 持久化本地持仓簿与保护性止损/止盈（重启后首次持仓快照到达时恢复）；
+    `SyncTimeout` 默认 30s，启动等待初始持仓/资金对账的超时。
+  - `FeedRetryDelay`（默认 1s）与 `FeedFailureTimeout`（默认 5s）控制行情故障后的
+    指数退避重试与有持仓异常超时的风控处置；`MaxTickAge`（默认 5s）拒绝过期报价下单。
+  - `SyncBroker` 可选接口：`Synced() <-chan struct{}`；CTP Broker 实现。未实现该
+    接口的 Broker 也必须先推送 `EventPositions` 与 `EventAccount`，否则 Start 超时失败。
+    启动失败会复位 started 允许同一引擎重试；对账超时不关闭柜台连接。
+- `LiveEngine.Start(ctx) / Stop() / Wait()`
+- `LiveEngine.Snapshot() LiveSnapshot`：`Quotes/Bars/Positions/NetPositions/Orders/
+  Fills/Trades/Account/Risk/Signals/Logs/CurrentBars/FeedIssues/FeedOutage`。
+  `FeedIssue.Kind` 区分 `subscribe`/`stale`（`FeedOutage.Kind=connection`）；各类
+  行情故障的超时风控都按 `TradingSessionStart` 只在相关品种交易时段内计时，休市
+  不累计、开盘后重新获得 `FeedFailureTimeout` 宽限；风控全平登记到 `ForceChase`
+  待平仓链，行情异常时不使用缓存价，恢复后自动追价。
+- `FeedEventSource` 可选接口：`FeedEvents() <-chan FeedEvent`；行情源异步订阅失败/
+  恢复事件进入 `FeedIssues` 与 `LiveEventFeedIssue/FeedResolved`，引擎自动重试。
+- `LiveEngine.Events() <-chan LiveEvent`：`tick/bar/order/fill/position/account/risk/signal/log`。
+  `BrokerEvent.EventFill` 是实时成交并改持仓；`BrokerEvent.EventFills` 是查询回来的
+  历史成交回放，只补录历史/委托，不重复改持仓和资金。
+- 手动干预：`PlaceManualOrder` / `ManualTrade` / `CancelOrder` / `FlattenAll` /
+  `SetStops` / `SetReduceOnly` / `TriggerRiskStop` / `ResetRisk` /
+  `SetStrategyEnabled` / `StrategyEnabled` / `History`。
+- `ctp.Config` / `ctp.Symbol`：`live/ctp.NewFeed`、`live/ctp.NewBroker` 负责
+  CTP 登录/查询/重连，并在原始报价与每手名义价之间换算。
+- `live/runner.Main()`：JSON 配置 + 策略注册的无界面实盘入口；
+  配置模板 `moon-live.example.json`。
+- `live/history.NewHTTP(url)`：可选 HTTP 历史 bar 源（`history_url`），按合约乘数换算价格。
+
+实盘语义：止损/止盈是本地盯 tick 触发后报对手价超价限价单并追价，不是交易所
+条件单；委托/成交/持仓/资金以柜台回报为准；上期所/能源中心自动拆平今/平昨；
+风控触发会停策略、撤单并平仓。

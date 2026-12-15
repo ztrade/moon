@@ -18,6 +18,7 @@ type lot struct {
 	risk      float64 // 每手风险 = |entryPx - stop|
 	feeOpen   float64 // 开仓手续费（部分平仓时按比例分摊）
 	openedDay int     // 开仓交易日（判平今/平昨）
+	orderID   string  // 实盘：产生该笔仓位的开仓委托 ID（部分成交合并用）
 }
 
 // book 持仓簿：多笔持仓按开仓顺序存放，平仓走 FIFO。

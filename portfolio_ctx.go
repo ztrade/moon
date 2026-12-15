@@ -178,6 +178,13 @@ func (c *portfolioCtx) SetStops(stop, target float64) {
 	}
 }
 
+func (c *portfolioCtx) Signal(format string, args ...any) {
+	if !c.e.cfg.Verbose {
+		return
+	}
+	fmt.Printf("[signal] "+format+"\n", args...)
+}
+
 func (c *portfolioCtx) Log(format string, args ...any) {
 	if !c.e.cfg.Verbose {
 		return
