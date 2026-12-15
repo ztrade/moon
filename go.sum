@@ -1,4 +1,6 @@
 github.com/ztrade/ctp v0.0.4 h1:GmSuopx9OjhKm4/p550PqZprppUSK0PyPXZuN2onpmw=
 github.com/ztrade/ctp v0.0.4/go.mod h1:F6mY4Zoyo5kVecAQg08iwni5gIC5ISoFv6a09xZs+NQ=
+github.com/ztrade/ctp v0.0.6 h1:PbXhaQHWE+oURRvArp5trf254AJ36QiqzpoBt42uOdo=
+github.com/ztrade/ctp v0.0.6/go.mod h1:F6mY4Zoyo5kVecAQg08iwni5gIC5ISoFv6a09xZs+NQ=
 golang.org/x/text v0.3.7 h1:olpwvP2KacW1ZWvsR7uQhoyTYvKAupfQrRGBFM352Gk=
 golang.org/x/text v0.3.7/go.mod h1:u+2+/6zg+i71rQMx5EYifcz6MCKuco9NR6JIITiCfzQ=
