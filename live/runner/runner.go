@@ -12,7 +12,7 @@
 //
 //	func main() { liverunner.Main() }
 //
-// 盯盘界面/告警程序不应依赖本包，而是直接用 moon.NewLive 注入自己的
+// 盯盘界面/告警程序不应依赖本包，而是直接用 live.NewLive 注入自己的
 // Feed/Broker，并消费 LiveEngine.Events()/Snapshot() 或调用手动下单方法。
 package runner
 
@@ -28,7 +28,8 @@ import (
 	"syscall"
 	"time"
 
-	moon "github.com/ztrade/moon"
+	"github.com/ztrade/moon/core"
+	"github.com/ztrade/moon/live"
 	"github.com/ztrade/moon/live/ctp"
 	"github.com/ztrade/moon/live/history"
 )
@@ -71,11 +72,11 @@ type FileConfig struct {
 	FeeMult               float64        `json:"fee_mult"`
 	FlatBefore            int            `json:"flat_before"`
 	TargetFrac            float64        `json:"target_frac"`
-	Risk                  moon.LiveRisk  `json:"risk"`
+	Risk                  live.LiveRisk  `json:"risk"`
 	ReadOnly              bool           `json:"read_only"`
 	Verbose               bool           `json:"verbose"`
 	Tag                   string         `json:"tag"`
-	Param                 moon.Params    `json:"param"`
+	Param                 core.Params    `json:"param"`
 	CTP                   ctp.Config     `json:"ctp"`
 }
 
@@ -100,12 +101,12 @@ func productOf(symbol string) string {
 	return strings.ToLower(s[:end])
 }
 
-func resolveSpec(sc SymbolConfig) (moon.Spec, error) {
+func resolveSpec(sc SymbolConfig) (core.Spec, error) {
 	product := strings.ToLower(strings.TrimSpace(sc.Product))
 	if product == "" {
 		product = productOf(sc.Symbol)
 	}
-	spec, ok := moon.LookupSpec(product)
+	spec, ok := core.LookupSpec(product)
 	if !ok {
 		return spec, fmt.Errorf("未知品种 %q（合约 %s）：内置表没有，请在 spec_file 中定义或填写 product", product, sc.Symbol)
 	}
@@ -161,12 +162,12 @@ func Main() {
 		log.Fatal("moon-live: 必须指定 -strategy 或配置文件 strategy")
 	}
 	if *paramS != "" {
-		var override moon.Params
+		var override core.Params
 		if err := json.Unmarshal([]byte(*paramS), &override); err != nil {
 			log.Fatalf("moon-live: param JSON 解析失败：%v", err)
 		}
 		if cfg.Param == nil {
-			cfg.Param = moon.Params{}
+			cfg.Param = core.Params{}
 		}
 		for k, v := range override {
 			cfg.Param[k] = v
@@ -179,7 +180,7 @@ func Main() {
 		cfg.Verbose = true
 	}
 	if cfg.SpecFile != "" {
-		codes, err := moon.LoadSpecFile(cfg.SpecFile)
+		codes, err := core.LoadSpecFile(cfg.SpecFile)
 		if err != nil {
 			log.Fatalf("moon-live: 加载品种参数失败：%v", err)
 		}
@@ -219,15 +220,15 @@ func Main() {
 		log.Fatal("moon-live: 配置文件至少需要一个 symbols 项")
 	}
 
-	strat, err := moon.New(cfg.Strategy)
+	strat, err := core.New(cfg.Strategy)
 	if err != nil {
 		log.Fatalf("moon-live: %v", err)
 	}
 	params := cfg.Param
 	if params == nil {
-		params = moon.Params{}
+		params = core.Params{}
 	}
-	params = moon.FillDefaults(strat, params)
+	params = core.FillDefaults(strat, params)
 	if err := strat.Init(params); err != nil {
 		log.Fatalf("moon-live: 策略 Init 失败：%v", err)
 	}
@@ -239,7 +240,7 @@ func Main() {
 		}
 	}
 
-	liveSymbols := make([]moon.LiveSymbol, 0, len(cfg.Symbols))
+	liveSymbols := make([]live.LiveSymbol, 0, len(cfg.Symbols))
 	ctpSymbols := make([]ctp.Symbol, 0, len(cfg.Symbols))
 	contracts := make([]string, 0, len(cfg.Symbols))
 	for _, sc := range cfg.Symbols {
@@ -258,7 +259,7 @@ func Main() {
 		if sc.TickSize > 0 {
 			liveTick = sc.TickSize * eff.Mult
 		}
-		ls := moon.LiveSymbol{
+		ls := live.LiveSymbol{
 			Key: sc.Key, Symbol: sc.Symbol, Exchange: eff.Exchange,
 			Spec: spec, Contract: sc.Symbol, TickSize: liveTick,
 		}
@@ -278,11 +279,11 @@ func Main() {
 	feed := ctp.NewFeed(ctpCfg, ctpSymbols)
 	br := ctp.NewBroker(ctpCfg, ctpSymbols)
 
-	var hist moon.HistorySource
+	var hist live.HistorySource
 	if strings.TrimSpace(cfg.HistoryURL) != "" {
 		hist = history.NewHTTP(cfg.HistoryURL)
 	}
-	eng, err := moon.NewLive(strat, moon.LiveConfig{
+	eng, err := live.NewLive(strat, live.LiveConfig{
 		Symbols: liveSymbols, Feed: feed, Broker: br, History: hist,
 		BarSeconds: cfg.BarSeconds, HistoryLimit: cfg.HistoryLimit,
 		InitEquity: cfg.InitEquity, RiskMoney: cfg.RiskMoney, MaxLots: cfg.MaxLots,
@@ -324,19 +325,19 @@ func Main() {
 	log.Printf("moon-live: 已停止 权益=%.2f 可用=%.2f", snap.Account.Equity, snap.Account.Available)
 }
 
-func printEvent(ev moon.LiveEvent) {
+func printEvent(ev live.LiveEvent) {
 	switch ev.Type {
-	case moon.LiveEventLog, moon.LiveEventSignal, moon.LiveEventRisk:
+	case live.LiveEventLog, live.LiveEventSignal, live.LiveEventRisk:
 		if msg := strings.TrimSpace(ev.Message); msg != "" {
 			log.Printf("[%s] %s %s", ev.Type, ev.Key, msg)
 		}
-	case moon.LiveEventOrder:
+	case live.LiveEventOrder:
 		if ev.Order != nil {
 			o := ev.Order
 			log.Printf("[order] %s %s %s %s %d/%d %s %s",
 				ev.Key, o.ID, o.Side, o.Status, o.Filled, o.Qty, o.Reason, o.Offset)
 		}
-	case moon.LiveEventFill:
+	case live.LiveEventFill:
 		if ev.Fill != nil {
 			f := ev.Fill
 			log.Printf("[fill] %s %s %s %s %d@%.3f %s",

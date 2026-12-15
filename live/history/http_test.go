@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	moon "github.com/ztrade/moon"
+	live "github.com/ztrade/moon/live"
 )
 
 func TestHTTPBarsScalesAndFiltersCurrentBar(t *testing.T) {
@@ -30,9 +30,9 @@ func TestHTTPBarsScalesAndFiltersCurrentBar(t *testing.T) {
 	}))
 	defer srv.Close()
 	h := NewHTTP(srv.URL)
-	sym := moon.LiveSymbol{
+	sym := live.LiveSymbol{
 		Key: "ap", Symbol: "AP2701",
-		Spec: moon.Spec{Code: "ap", Exchange: "CZCE", Mult: 10, MarginRate: 10, FeeOpen: 1, FeeClose: 1, FeeToday: 1},
+		Spec: live.Spec{Code: "ap", Exchange: "CZCE", Mult: 10, MarginRate: 10, FeeOpen: 1, FeeClose: 1, FeeToday: 1},
 	}
 	bars, err := h.Bars(context.Background(), sym, 60, 10)
 	if err != nil {

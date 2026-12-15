@@ -1,7 +1,8 @@
 # moon API 参考
 
-权威定义以源码为准：`strategy.go`、`ctx.go`、`bar.go`、`tick.go`、`engine.go`、
-`spec*.go`、`stats.go`、`risk.go`、`tick_td.go`、`runner/runner.go`。
+权威定义以源码为准：共享类型在 `core/`（strategy/ctx/bar/tick/spec/calendar/stats/types），
+回测在 `backtest/`（engine/portfolio/tick_td/cache），实盘在 `live/`（engine/exec/risk/
+feed_monitor/state 及 ctp/history/runner）；根包 `moon` 是公共门面别名与入口。
 本文件是使用视角的摘要，字段语义以源码注释为准。
 
 ## 1. Strategy 与注册
@@ -324,7 +325,7 @@ type TickFeed interface {
 - 缓存默认目录 `~/.cache/moon`；key 含品种、周期、区间、乘数与合成口径版本。
 - `mult` 必须与 `Spec.Effective(contract).Mult` 一致：合成 bar 与撮合共用它换算价格。
 
-合成口径（详见 `aggregate_tick.go` 注释）：
+合成口径（详见 `core/aggregate_tick.go` 注释）：
 
 1. 只有累计 `Volume` 增加的 tick 才算成交并参与 OHLC。
 2. 成交量增量归属到后一笔 tick 所在 bar（与 ctpmonitor 一致）。

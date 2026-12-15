@@ -19,7 +19,7 @@ import (
 
 	zctp "github.com/ztrade/ctp"
 
-	moon "github.com/ztrade/moon"
+	live "github.com/ztrade/moon/live"
 )
 
 // Broker 是 CTP 交易适配器，拥有一个 TdApi 实例。
@@ -28,7 +28,7 @@ type Broker struct {
 	symbols               map[string]Symbol
 	api                   *zctp.CThostFtdcTraderApi
 	spi                   *tdSpi
-	events                chan moon.BrokerEvent
+	events                chan live.BrokerEvent
 	ctx                   context.Context
 	cancel                context.CancelFunc
 	startCh               chan error
@@ -49,7 +49,7 @@ type Broker struct {
 	byClient              map[string]*orderState
 	byRef                 map[orderKey]*orderState
 	bySys                 map[string]*orderState
-	posAccum              []moon.BrokerPosition
+	posAccum              []live.BrokerPosition
 	posQueryID            int
 	posDone               chan struct{}
 	posReady              bool
@@ -64,9 +64,9 @@ type Broker struct {
 	orderDone             chan struct{}
 	tradeQueryID          int
 	tradeDone             chan struct{}
-	tradeAccum            []moon.Fill
+	tradeAccum            []live.Fill
 	cancelStates          map[int]*cancelState
-	instrumentAccum       []moon.Instrument
+	instrumentAccum       []live.Instrument
 	instrumentSeen        map[string]bool
 	instrumentEmitted     int
 	instrumentDone        chan struct{}
@@ -88,8 +88,8 @@ type orderState struct {
 	sysIDRaw   string
 	exchangeID string
 	symbol     string
-	side       moon.Side
-	offset     moon.Offset
+	side       live.Side
+	offset     live.Offset
 	price      float64
 	qty        int
 	reason     string
@@ -114,7 +114,7 @@ func NewBroker(cfg Config, symbols []Symbol) *Broker {
 	b := &Broker{
 		cfg:          cfg,
 		symbols:      make(map[string]Symbol, len(symbols)),
-		events:       make(chan moon.BrokerEvent, 4096),
+		events:       make(chan live.BrokerEvent, 4096),
 		startCh:      make(chan error, 1),
 		refreshCh:    make(chan struct{}, 1),
 		byClient:     make(map[string]*orderState),
@@ -148,9 +148,9 @@ func (b *Broker) symbolInfo(symbol string) Symbol {
 	return s
 }
 
-func (b *Broker) Events() <-chan moon.BrokerEvent { return b.events }
+func (b *Broker) Events() <-chan live.BrokerEvent { return b.events }
 
-// Synced 实现 moon.SyncBroker：初始持仓与资金查询都成功返回后关闭。
+// Synced 实现 live.SyncBroker：初始持仓与资金查询都成功返回后关闭。
 func (b *Broker) Synced() <-chan struct{} {
 	b.mu.Lock()
 	ch := b.syncCh
@@ -311,7 +311,7 @@ func (b *Broker) Close() error {
 }
 
 // PlaceOrder sends a limit order at req.Price.
-func (b *Broker) PlaceOrder(req moon.OrderRequest) error {
+func (b *Broker) PlaceOrder(req live.OrderRequest) error {
 	b.mu.Lock()
 	if b.closed || !b.ready || b.api == nil {
 		b.mu.Unlock()
@@ -498,7 +498,7 @@ func (b *Broker) handleCancelResult(reqID, errID int, errMsg string) {
 			state.clientID, state.attempt+1, errID, errMsg)
 		go func() {
 			if err := b.sendCancel(state.clientID, state.attempt+1); err != nil {
-				b.emit(moon.BrokerEvent{Type: moon.EventCancelRejected, ClientID: state.clientID, Message: err.Error()})
+				b.emit(live.BrokerEvent{Type: live.EventCancelRejected, ClientID: state.clientID, Message: err.Error()})
 			}
 		}()
 		return
@@ -509,8 +509,8 @@ func (b *Broker) handleCancelResult(reqID, errID int, errMsg string) {
 	} else {
 		b.logError("ctp td: cancel rejected: %s", msg)
 	}
-	b.emit(moon.BrokerEvent{
-		Type: moon.EventCancelRejected, ClientID: state.clientID,
+	b.emit(live.BrokerEvent{
+		Type: live.EventCancelRejected, ClientID: state.clientID,
 		ErrorID: errID, Message: msg, CancelFinished: finished,
 	})
 }
@@ -519,7 +519,7 @@ func (b *Broker) logInfo(format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
 	log.Print(msg)
 	select {
-	case b.events <- moon.BrokerEvent{Type: moon.EventLog, Message: msg}:
+	case b.events <- live.BrokerEvent{Type: live.EventLog, Message: msg}:
 	default:
 	}
 }
@@ -528,12 +528,12 @@ func (b *Broker) logError(format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
 	log.Print(msg)
 	select {
-	case b.events <- moon.BrokerEvent{Type: moon.EventError, Message: msg}:
+	case b.events <- live.BrokerEvent{Type: live.EventError, Message: msg}:
 	default:
 	}
 }
 
-func (b *Broker) emit(ev moon.BrokerEvent) {
+func (b *Broker) emit(ev live.BrokerEvent) {
 	select {
 	case b.events <- ev:
 	default:
@@ -1177,7 +1177,7 @@ func (b *Broker) signalInstrumentDone(reqID int) {
 // after each exchange query and once more after the loop.
 func (b *Broker) publishInstruments() {
 	b.mu.Lock()
-	out := append([]moon.Instrument(nil), b.instrumentAccum...)
+	out := append([]live.Instrument(nil), b.instrumentAccum...)
 	if len(out) == b.instrumentEmitted {
 		b.mu.Unlock()
 		return
@@ -1211,7 +1211,7 @@ func (b *Broker) publishInstruments() {
 	}
 
 	log.Printf("ctp td: instrument list loaded: %d instruments", len(out))
-	b.emit(moon.BrokerEvent{Type: moon.EventInstruments, Instruments: out})
+	b.emit(live.BrokerEvent{Type: live.EventInstruments, Instruments: out})
 }
 
 func (b *Broker) refresh() {
@@ -1394,9 +1394,9 @@ func (s *tdSpi) rejectOrder(p *zctp.CThostFtdcInputOrderField, info *zctp.CThost
 	}
 	now := time.Now()
 	mult := s.b.multiplier(p.InstrumentID)
-	s.b.emit(moon.BrokerEvent{Type: moon.EventOrder, Order: &moon.Order{
+	s.b.emit(live.BrokerEvent{Type: live.EventOrder, Order: &live.Order{
 		ID: st.clientID, Symbol: p.InstrumentID, Side: st.side,
-		Price: p.LimitPrice * mult, Qty: p.VolumeTotalOriginal, Status: moon.OrderRejected,
+		Price: p.LimitPrice * mult, Qty: p.VolumeTotalOriginal, Status: live.OrderRejected,
 		Time: now, Reason: reason, StrategyID: st.strategyID, Offset: st.offset,
 		Exchange: st.exchangeID,
 	}})
@@ -1469,7 +1469,7 @@ func (s *tdSpi) OnRtnOrder(p *zctp.CThostFtdcOrderField) {
 	if reason == "" {
 		reason = p.StatusMsg
 	}
-	if p.StatusMsg != "" && p.StatusMsg != "CTP:已接受" && status == moon.OrderRejected {
+	if p.StatusMsg != "" && p.StatusMsg != "CTP:已接受" && status == live.OrderRejected {
 		s.b.logError("ctp td: %s 委托被拒：%s", st.clientID, p.StatusMsg)
 	}
 	offset := st.offset
@@ -1477,14 +1477,14 @@ func (s *tdSpi) OnRtnOrder(p *zctp.CThostFtdcOrderField) {
 		offset = offsetFromByte(p.CombOffsetFlag[0])
 	}
 	mult := s.b.multiplier(p.InstrumentID)
-	s.b.emit(moon.BrokerEvent{Type: moon.EventOrder, Order: &moon.Order{
+	s.b.emit(live.BrokerEvent{Type: live.EventOrder, Order: &live.Order{
 		ID: st.clientID, OrderRef: st.orderRef, OrderSysID: st.sysID,
 		Exchange: st.exchangeID, Symbol: p.InstrumentID, Side: st.side,
 		Price: p.LimitPrice * mult, Qty: p.VolumeTotalOriginal, Filled: p.VolumeTraded,
 		Status: status, Time: time.Now(), Reason: reason,
 		StrategyID: st.strategyID, Offset: offset,
 	}})
-	if status == moon.OrderFilled || status == moon.OrderCanceled || status == moon.OrderRejected {
+	if status == live.OrderFilled || status == live.OrderCanceled || status == live.OrderRejected {
 		s.b.refresh()
 	}
 }
@@ -1513,14 +1513,14 @@ func (s *tdSpi) OnRtnTrade(p *zctp.CThostFtdcTradeField) {
 	tradeID := makeTradeID(p.ExchangeID, p.TradeID, p.Direction,
 		ref, p.TradeTime, p.SequenceNo, p.Volume)
 	mult := s.b.multiplier(p.InstrumentID)
-	t := &moon.Fill{
+	t := &live.Fill{
 		ID: tradeID, OrderID: clientID, Symbol: p.InstrumentID,
 		Exchange: strings.TrimSpace(p.ExchangeID),
 		Side:     sideFromByte(p.Direction), Price: p.Price * mult, Qty: p.Volume,
 		Time: tradeTime(p.TradeDate, p.TradeTime), Reason: reason,
 		StrategyID: strategyID, Offset: offset,
 	}
-	s.b.emit(moon.BrokerEvent{Type: moon.EventFill, Fill: t})
+	s.b.emit(live.BrokerEvent{Type: live.EventFill, Fill: t})
 	s.b.refresh()
 }
 
@@ -1597,7 +1597,7 @@ func ctpText(s string) string {
 	return s
 }
 
-func instrumentFromCTP(p *zctp.CThostFtdcInstrumentField) moon.Instrument {
+func instrumentFromCTP(p *zctp.CThostFtdcInstrumentField) live.Instrument {
 	tickSize := p.PriceTick
 	if !validPositive(tickSize) {
 		tickSize = 0
@@ -1610,7 +1610,7 @@ func instrumentFromCTP(p *zctp.CThostFtdcInstrumentField) moon.Instrument {
 	if !validNum(shortRate) {
 		shortRate = 0
 	}
-	return moon.Instrument{
+	return live.Instrument{
 		Symbol:          strings.TrimSpace(p.InstrumentID),
 		Name:            ctpText(p.InstrumentName),
 		Exchange:        strings.TrimSpace(p.ExchangeID),
@@ -1650,7 +1650,7 @@ func (s *tdSpi) OnRspQryOrder(p *zctp.CThostFtdcOrderField, info *zctp.CThostFtd
 		}
 		if symbol != "" && id != "" {
 			side := sideFromByte(p.Direction)
-			offset := moon.OffsetOpen
+			offset := live.OffsetOpen
 			if len(p.CombOffsetFlag) > 0 {
 				offset = offsetFromByte(p.CombOffsetFlag[0])
 			}
@@ -1715,7 +1715,7 @@ func (s *tdSpi) OnRspQryOrder(p *zctp.CThostFtdcOrderField, info *zctp.CThostFtd
 				s.b.orderSeen[orderRef] = true
 			}
 			s.b.mu.Unlock()
-			s.b.emit(moon.BrokerEvent{Type: moon.EventOrder, Order: &moon.Order{
+			s.b.emit(live.BrokerEvent{Type: live.EventOrder, Order: &live.Order{
 				ID: id, OrderRef: orderRef, OrderSysID: sysID, Exchange: exchange,
 				Symbol: symbol, Side: side, Price: p.LimitPrice * mult,
 				Qty: p.VolumeTotalOriginal, Filled: p.VolumeTraded,
@@ -1742,7 +1742,7 @@ func (s *tdSpi) emitOrderSync(reqID int) {
 	}
 	at := s.b.orderQueryAt
 	s.b.mu.Unlock()
-	s.b.emit(moon.BrokerEvent{Type: moon.EventOrdersSynced, OrderKeys: keys, SyncedAt: at})
+	s.b.emit(live.BrokerEvent{Type: live.EventOrdersSynced, OrderKeys: keys, SyncedAt: at})
 	s.b.signalOrderDone(reqID)
 }
 
@@ -1792,7 +1792,7 @@ func (s *tdSpi) OnRspQryTrade(p *zctp.CThostFtdcTradeField, info *zctp.CThostFtd
 		tradeID := makeTradeID(p.ExchangeID, p.TradeID, p.Direction,
 			ref, p.TradeTime, p.SequenceNo, p.Volume)
 		mult := s.b.multiplier(symbol)
-		t := moon.Fill{
+		t := live.Fill{
 			ID: tradeID, OrderID: clientID, Symbol: symbol,
 			Exchange: strings.TrimSpace(p.ExchangeID),
 			Side:     sideFromByte(p.Direction), Price: p.Price * mult, Qty: p.Volume,
@@ -1806,10 +1806,10 @@ func (s *tdSpi) OnRspQryTrade(p *zctp.CThostFtdcTradeField, info *zctp.CThostFtd
 	}
 	if last {
 		s.b.mu.Lock()
-		out := append([]moon.Fill(nil), s.b.tradeAccum...)
+		out := append([]live.Fill(nil), s.b.tradeAccum...)
 		s.b.tradeAccum = s.b.tradeAccum[:0]
 		s.b.mu.Unlock()
-		s.b.emit(moon.BrokerEvent{Type: moon.EventFills, Fills: out})
+		s.b.emit(live.BrokerEvent{Type: live.EventFills, Fills: out})
 		s.b.signalTradeDone(reqID)
 	}
 }
@@ -1835,10 +1835,10 @@ func (s *tdSpi) OnRspQryInvestorPosition(p *zctp.CThostFtdcInvestorPositionField
 	}
 	if last {
 		s.b.mu.Lock()
-		out := append([]moon.BrokerPosition(nil), s.b.posAccum...)
+		out := append([]live.BrokerPosition(nil), s.b.posAccum...)
 		s.b.posAccum = s.b.posAccum[:0]
 		s.b.mu.Unlock()
-		s.b.emit(moon.BrokerEvent{Type: moon.EventPositions, Positions: out})
+		s.b.emit(live.BrokerEvent{Type: live.EventPositions, Positions: out})
 		s.b.signalPosDone(reqID)
 		s.b.markPositionsReady()
 	}
@@ -1861,16 +1861,16 @@ func inferMultiplier(cost float64, position int, preSettlement float64) float64 
 	return 0
 }
 
-func (s *tdSpi) positionFromCTP(p *zctp.CThostFtdcInvestorPositionField) (moon.BrokerPosition, bool) {
+func (s *tdSpi) positionFromCTP(p *zctp.CThostFtdcInvestorPositionField) (live.BrokerPosition, bool) {
 	symbol := strings.TrimSpace(p.InstrumentID)
 	if symbol == "" || p.Position <= 0 {
-		return moon.BrokerPosition{}, false
+		return live.BrokerPosition{}, false
 	}
 	// Exchanges may return an extra combination-position row after the close,
 	// in addition to the single-leg rows. Counting both would double the
 	// position; the single-leg rows are the ones that can be closed.
 	if p.CombPosition > 0 {
-		return moon.BrokerPosition{}, false
+		return live.BrokerPosition{}, false
 	}
 	cfg := s.b.symbolInfo(symbol)
 	positionCost := p.PositionCost
@@ -1923,7 +1923,7 @@ func (s *tdSpi) positionFromCTP(p *zctp.CThostFtdcInvestorPositionField) (moon.B
 	if v, ok := finiteNum(p.PositionProfit); ok {
 		unrealized = v
 	}
-	pos := moon.BrokerPosition{
+	pos := live.BrokerPosition{
 		Symbol: symbol, Multiplier: mult,
 		LongFrozen: p.LongFrozen, ShortFrozen: p.ShortFrozen,
 		Realized: realized, Unrealized: unrealized,
@@ -1949,7 +1949,7 @@ func (s *tdSpi) positionFromCTP(p *zctp.CThostFtdcInvestorPositionField) (moon.B
 		}
 		pos.ShortAvg = avg
 	default:
-		return moon.BrokerPosition{}, false
+		return live.BrokerPosition{}, false
 	}
 	return pos, true
 }
@@ -1957,7 +1957,7 @@ func (s *tdSpi) positionFromCTP(p *zctp.CThostFtdcInvestorPositionField) (moon.B
 // accountFromCTP converts the CTP account row. DayPnL must exclude deposits
 // and withdrawals; otherwise a cash transfer can look like a trading loss and
 // trip the daily-loss risk limit.
-func accountFromCTP(p *zctp.CThostFtdcTradingAccountField) *moon.Account {
+func accountFromCTP(p *zctp.CThostFtdcTradingAccountField) *live.Account {
 	dayStart := p.PreBalance
 	if !validPositive(dayStart) {
 		dayStart = p.Balance
@@ -1996,7 +1996,7 @@ func accountFromCTP(p *zctp.CThostFtdcTradingAccountField) *moon.Account {
 	if !validNum(withdraw) {
 		withdraw = 0
 	}
-	return &moon.Account{
+	return &live.Account{
 		InitialBalance: dayStart,
 		Balance:        balance,
 		Equity:         balance,
@@ -2029,73 +2029,73 @@ func (s *tdSpi) OnRspQryTradingAccount(p *zctp.CThostFtdcTradingAccountField, in
 		return
 	}
 	acct := accountFromCTP(p)
-	s.b.emit(moon.BrokerEvent{Type: moon.EventAccount, Account: acct})
+	s.b.emit(live.BrokerEvent{Type: live.EventAccount, Account: acct})
 	s.b.markAccountReady()
 	if last {
 		s.b.signalAccountDone(reqID)
 	}
 }
 
-func directionByte(side moon.Side) byte {
-	if side == moon.Sell {
+func directionByte(side live.Side) byte {
+	if side == live.Sell {
 		return '1'
 	}
 	return '0'
 }
 
-func sideFromByte(b byte) moon.Side {
+func sideFromByte(b byte) live.Side {
 	if b == '1' {
-		return moon.Sell
+		return live.Sell
 	}
-	return moon.Buy
+	return live.Buy
 }
 
-func offsetFlag(o moon.Offset) string {
+func offsetFlag(o live.Offset) string {
 	switch o {
-	case moon.OffsetCloseToday:
+	case live.OffsetCloseToday:
 		return "3"
-	case moon.OffsetCloseYesterday:
+	case live.OffsetCloseYesterday:
 		return "4"
-	case moon.OffsetClose:
+	case live.OffsetClose:
 		return "1"
 	default:
 		return "0"
 	}
 }
 
-func offsetFromByte(b byte) moon.Offset {
+func offsetFromByte(b byte) live.Offset {
 	switch b {
 	case '1':
-		return moon.OffsetClose
+		return live.OffsetClose
 	case '3':
-		return moon.OffsetCloseToday
+		return live.OffsetCloseToday
 	case '4':
-		return moon.OffsetCloseYesterday
+		return live.OffsetCloseYesterday
 	default:
-		return moon.OffsetOpen
+		return live.OffsetOpen
 	}
 }
 
 func orderStatus(b byte) string {
 	switch b {
 	case '0':
-		return moon.OrderFilled
+		return live.OrderFilled
 	case '1':
 		// Partially filled and still in the queue.
-		return moon.OrderPartial
+		return live.OrderPartial
 	case '2':
 		// Partially filled but no longer in the queue; the remainder will
 		// not fill unless it is re-submitted.
-		return moon.OrderCanceled
+		return live.OrderCanceled
 	case '3':
-		return moon.OrderWorking
+		return live.OrderWorking
 	case '4':
 		// No trade and not in the queue.
-		return moon.OrderRejected
+		return live.OrderRejected
 	case '5':
-		return moon.OrderCanceled
+		return live.OrderCanceled
 	default:
-		return moon.OrderWorking
+		return live.OrderWorking
 	}
 }
 
@@ -2103,7 +2103,7 @@ func orderStatus(b byte) string {
 // plus InsertRejected submit status) from a user/exchange cancellation.
 func orderStatusWithSubmit(status, submit byte) string {
 	if status == '5' && submit == '4' {
-		return moon.OrderRejected
+		return live.OrderRejected
 	}
 	return orderStatus(status)
 }

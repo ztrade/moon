@@ -14,7 +14,7 @@ import (
 
 	zctp "github.com/ztrade/ctp"
 
-	moon "github.com/ztrade/moon"
+	live "github.com/ztrade/moon/live"
 )
 
 const subscribeBatchSize = 100
@@ -26,7 +26,7 @@ type Feed struct {
 	subs   []string
 	api    *zctp.CThostFtdcMdApi
 	spi    *mdSpi
-	out    chan<- moon.Tick
+	out    chan<- live.Tick
 	ctx    context.Context
 	cancel context.CancelFunc
 
@@ -40,7 +40,7 @@ type Feed struct {
 	subscribed map[string]bool
 	desired    map[string]bool
 	subFailed  map[string]bool
-	feedEvents chan moon.FeedEvent
+	feedEvents chan live.FeedEvent
 	loginCh    chan error
 }
 
@@ -53,7 +53,7 @@ func NewFeed(cfg Config, symbols []Symbol) *Feed {
 		subscribed: make(map[string]bool),
 		desired:    make(map[string]bool),
 		subFailed:  make(map[string]bool),
-		feedEvents: make(chan moon.FeedEvent, 4096),
+		feedEvents: make(chan live.FeedEvent, 4096),
 		subs:       make([]string, 0, len(cfg.Symbols)+len(symbols)),
 	}
 	for _, s := range symbols {
@@ -82,10 +82,10 @@ func NewFeed(cfg Config, symbols []Symbol) *Feed {
 
 func (f *Feed) Name() string { return "CTP 行情" }
 
-// FeedEvents 实现 moon.FeedEventSource，报告异步订阅失败/恢复。
-func (f *Feed) FeedEvents() <-chan moon.FeedEvent { return f.feedEvents }
+// FeedEvents 实现 live.FeedEventSource，报告异步订阅失败/恢复。
+func (f *Feed) FeedEvents() <-chan live.FeedEvent { return f.feedEvents }
 
-func (f *Feed) emitFeedEvent(ev moon.FeedEvent) {
+func (f *Feed) emitFeedEvent(ev live.FeedEvent) {
 	if ev.Time.IsZero() {
 		ev.Time = time.Now()
 	}
@@ -96,7 +96,7 @@ func (f *Feed) emitFeedEvent(ev moon.FeedEvent) {
 	}
 }
 
-// Status 实现 moon.StatusFeed。
+// Status 实现 live.StatusFeed。
 func (f *Feed) Status() (bool, string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -112,7 +112,7 @@ func (f *Feed) Status() (bool, string) {
 	return false, "未连接"
 }
 
-// Subscribe 实现 moon.FeedSubscriber。对已订阅合约幂等；同步订阅失败或柜台
+// Subscribe 实现 live.FeedSubscriber。对已订阅合约幂等；同步订阅失败或柜台
 // 异步拒绝会从 subscribed 中回滚，调用方重试 Subscribe 即可重新发起（desired
 // 集合保留，连接重建时仍会全量重订阅）。
 func (f *Feed) Subscribe(symbols []string) error {
@@ -160,7 +160,7 @@ func (f *Feed) Subscribe(symbols []string) error {
 			}
 			f.mu.Unlock()
 			for _, symbol := range failed {
-				f.emitFeedEvent(moon.FeedEvent{Symbol: symbol, OK: false, Message: err.Error()})
+				f.emitFeedEvent(live.FeedEvent{Symbol: symbol, OK: false, Message: err.Error()})
 			}
 			break
 		}
@@ -179,7 +179,7 @@ func (f *Feed) Subscribe(symbols []string) error {
 
 // Start 连接行情前置、登录并订阅合约。CTP API 内部负责断线重连。
 // 启动失败会清理本次尝试的 API 并复位 started，允许同一 Feed 重试。
-func (f *Feed) Start(ctx context.Context, out chan<- moon.Tick) error {
+func (f *Feed) Start(ctx context.Context, out chan<- live.Tick) error {
 	f.mu.Lock()
 	if f.started {
 		if !f.closed && f.ctx != nil && f.ctx.Err() == nil {
@@ -318,7 +318,7 @@ func (f *Feed) subscribe() {
 				}
 				f.mu.Unlock()
 				for _, symbol := range failed {
-					f.emitFeedEvent(moon.FeedEvent{Symbol: symbol, OK: false, Message: err.Error()})
+					f.emitFeedEvent(live.FeedEvent{Symbol: symbol, OK: false, Message: err.Error()})
 				}
 				break
 			}
@@ -348,7 +348,7 @@ func (f *Feed) signalLogin(err error) {
 	}
 }
 
-func (f *Feed) emit(t moon.Tick) {
+func (f *Feed) emit(t live.Tick) {
 	f.mu.Lock()
 	out := f.out
 	closed := f.closed
@@ -437,7 +437,7 @@ func (s *mdSpi) OnRspSubMarketData(p *zctp.CThostFtdcSpecificInstrumentField, in
 			delete(s.f.subscribed, symbol)
 			s.f.subFailed[symbol] = true
 			s.f.mu.Unlock()
-			s.f.emitFeedEvent(moon.FeedEvent{
+			s.f.emitFeedEvent(live.FeedEvent{
 				Symbol: symbol, OK: false,
 				Message: fmt.Sprintf("%d %s", info.ErrorID, info.ErrorMsg),
 			})
@@ -456,7 +456,7 @@ func (s *mdSpi) OnRspSubMarketData(p *zctp.CThostFtdcSpecificInstrumentField, in
 	}
 	s.f.mu.Unlock()
 	if wasFailed {
-		s.f.emitFeedEvent(moon.FeedEvent{Symbol: symbol, OK: true})
+		s.f.emitFeedEvent(live.FeedEvent{Symbol: symbol, OK: true})
 	}
 }
 
@@ -497,7 +497,7 @@ func (s *mdSpi) OnRtnDepthMarketData(d *zctp.CThostFtdcDepthMarketDataField) {
 	if validPrice(d.LowerLimitPrice) {
 		lower = d.LowerLimitPrice * mult
 	}
-	tick := moon.Tick{
+	tick := live.Tick{
 		Symbol:     symbol,
 		Ts:         float64(tickTime.UnixNano()) / 1e9,
 		Last:       last * mult,
@@ -512,17 +512,17 @@ func (s *mdSpi) OnRtnDepthMarketData(d *zctp.CThostFtdcDepthMarketDataField) {
 	askVol := []int{d.AskVolume1, d.AskVolume2, d.AskVolume3, d.AskVolume4, d.AskVolume5}
 	for i := 0; i < 5; i++ {
 		if validPrice(bidPx[i]) {
-			tick.Bids[i] = moon.Level{Px: bidPx[i] * mult, Vol: float64(bidVol[i])}
+			tick.Bids[i] = live.Level{Px: bidPx[i] * mult, Vol: float64(bidVol[i])}
 		}
 		if validPrice(askPx[i]) {
-			tick.Asks[i] = moon.Level{Px: askPx[i] * mult, Vol: float64(askVol[i])}
+			tick.Asks[i] = live.Level{Px: askPx[i] * mult, Vol: float64(askVol[i])}
 		}
 	}
 	if tick.Bids[0].Px <= 0 {
-		tick.Bids[0] = moon.Level{Px: tick.Last, Vol: float64(d.BidVolume1)}
+		tick.Bids[0] = live.Level{Px: tick.Last, Vol: float64(d.BidVolume1)}
 	}
 	if tick.Asks[0].Px <= 0 {
-		tick.Asks[0] = moon.Level{Px: tick.Last, Vol: float64(d.AskVolume1)}
+		tick.Asks[0] = live.Level{Px: tick.Last, Vol: float64(d.AskVolume1)}
 	}
 
 	s.f.mu.Lock()

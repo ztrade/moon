@@ -353,13 +353,16 @@ bt -dump-spec > specs/specs.json             # 导出内置表作为模板
 | 执行 | `engine` / `portfolioEngine` 内部撮合 | `Broker`：`live/ctp.Broker` 报单/撤单 + 回报驱动仓位 |
 | 策略 | `moon.Run` / `moon.RunPortfolio` | `moon.NewLive` |
 
-根包 `moon` **不 import cgo**：`LiveEngine` 只依赖 `QuoteFeed` / `Broker`
-接口；CTP 适配器在 `live/ctp`，无界面执行器在 `live/runner`。因此策略仓库
-只跑回测时不需要链接 CTP 动态库，实盘时再装配 `live/ctp` 即可。
+代码按三层组织：`core/` 放共享类型/工具（Strategy/Context、Tick/Bar、Spec、
+交易日历、统计、tick 合成），`backtest/` 放回测引擎与 TDFeed/缓存，`live/` 放实盘
+引擎及其 `ctp`/`history`/`runner` 适配器；根包 `moon` 只做类型别名与入口门面
+（`moon.Run`/`moon.RunPortfolio`/`moon.NewLive` 等），策略仍只 import
+`github.com/ztrade/moon`。`core/` 与根包门面均不 import cgo；CTP cgo 适配器只在
+`live/ctp`，因此纯回测不链接动态库，实盘时再装配即可。
 
 ### 7.1 实盘引擎做什么
 
-`LiveEngine`（`live_*.go`）复用同一个 `Strategy` 接口与 `Context` 方法：
+`LiveEngine`（`live/` 目录）复用同一个 `Strategy` 接口与 `Context` 方法：
 
 - **启动对账门闩**：`Start` 先消费初始持仓/资金事件，要求 `EventPositions` 与
   `EventAccount` 都已应用；`Broker` 若实现 `SyncBroker`（CTP 适配器实现）还要求

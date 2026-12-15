@@ -282,7 +282,8 @@ lots, stopPx, risk, r, fees, reason`。
   连续开仓，直到保证金上限。
 - **止损写反**：多头 stop 必须低于参考价，空头必须高于；target 同理，否则
   `Enter` 返回 error。务必处理返回值。
-- **以为 OnBar 的单当根成交**：它在下一根 bar 的第一条 tick 才撮合。
+- **以为 OnBar 的单当根成交**：回测里在下一根 bar 的第一条 tick 撮合；实盘里
+  `OnBar` 下单直接发真实委托，不保证当笔/下一 tick 成交，需按 `Position()` 状态机处理。
 - **tpFrac 没写进 ParamSpec**：runner 用 `params.F("tpFrac")` 设置
   `Config.TargetFrac`；参数未声明就不会出现在默认值里，止盈会全平。
 - **多臂共用 Tag**：`RS` 按 `(Tag, OpenID)` 归组，多个臂同 Tag 会把不同臂的
@@ -293,3 +294,49 @@ lots, stopPx, risk, r, fees, reason`。
   `c.Symbol()`；对其它品种先用 `PositionOf/HistoryOf` 决策，等它的回调再下单。
 - **拿无 tick 区间的结果下结论**：引擎会退回 bar 级兜底并记 warning，
   该区间成交价系统性偏乐观。
+
+## 7. 同一策略做实盘（live/runner）
+
+策略文件不变（仍 `package mystrat`、实现 `moon.Strategy`、`init()` 注册）。
+在策略仓库新增 `cmd/live/main.go`：
+
+```go
+package main
+
+import (
+    liverunner "github.com/ztrade/moon/live/runner"
+    _ "example.com/mystrat"
+)
+
+func main() { liverunner.Main() }
+```
+
+```bash
+go build -o /tmp/moonlive ./cmd/live
+cp moon-live.example.json moon-live.json
+# 修改 strategy/symbols(合约+tick_size)/param/risk/ctp/state_file
+/tmp/moonlive -config moon-live.json
+/tmp/moonlive -config moon-live.json -readonly -verbose   # 只读盯盘
+```
+
+作为库嵌入盯盘程序（如 supermoon 风格 GUI）时，复用其现有 CTP MD/TD 实例写桥接
+实现 `moon.QuoteFeed` / `moon.Broker`（实现 `SyncBroker` 更好），再调用：
+
+```go
+eng, err := live.NewLive(strat, live.LiveConfig{
+    Symbols: []live.LiveSymbol{{
+        Key: "ap", Symbol: "AP2701", Exchange: "CZCE",
+        Spec: apSpec, Contract: "AP2701",
+        TickSize: rawTick * apSpec.Mult, // moon 每手名义价量纲
+    }},
+    Feed: bridgeFeed, Broker: bridgeBroker,
+    BarSeconds: 60, InitEquity: 100000, RiskMoney: 1000,
+    StatePath: "moon-live-state.json",
+    Risk: live.LiveRisk{MaxOrderQty: 5, MaxDailyLossPct: 0.02,
+        StopSlipTicks: 3, StopChaseMs: 500, StopChaseMax: 10},
+})
+```
+
+实盘差异：`OnBar` 下单直接发真实委托（对手价限价）；止损/止盈由引擎本地盯 tick
+触发并追价；持仓/资金以柜台回报为准；重启恢复保护价需要 `StatePath`；合约换月
+需人工换配置/重启。不要同时在 supermoon 和 moon 各起一套 CTP 交易链路。

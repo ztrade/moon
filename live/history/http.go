@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	moon "github.com/ztrade/moon"
+	live "github.com/ztrade/moon/live"
 )
 
 // HTTP 从可配置 JSON 接口加载历史 bar。URL 支持 {symbol}/{period}/{start}/
@@ -31,9 +31,9 @@ func NewHTTP(rawURL string) *HTTP {
 
 func (h *HTTP) Name() string { return "HTTP 历史数据" }
 
-// Bars 实现 moon.HistorySource。请求时间窗口按 limit 估算并覆盖非交易时段；
+// Bars 实现 live.HistorySource。请求时间窗口按 limit 估算并覆盖非交易时段；
 // HTTP 返回的原始报价按 sym.Spec.Effective(sym.Contract).Mult 转为每手名义价。
-func (h *HTTP) Bars(ctx context.Context, sym moon.LiveSymbol, period int64, limit int) ([]moon.Bar, error) {
+func (h *HTTP) Bars(ctx context.Context, sym live.LiveSymbol, period int64, limit int) ([]live.Bar, error) {
 	if strings.TrimSpace(h.URL) == "" {
 		return nil, fmt.Errorf("history: empty url")
 	}
@@ -85,15 +85,15 @@ func (h *HTTP) Bars(ctx context.Context, sym moon.LiveSymbol, period int64, limi
 	return scaleBars(msBars, mult, period, limit), nil
 }
 
-func scaleBars(bars []moon.Bar, mult float64, period int64, limit int) []moon.Bar {
-	out := make([]moon.Bar, 0, len(bars))
+func scaleBars(bars []live.Bar, mult float64, period int64, limit int) []live.Bar {
+	out := make([]live.Bar, 0, len(bars))
 	for _, b := range bars {
 		b.Open *= mult
 		b.High *= mult
 		b.Low *= mult
 		b.Close *= mult
 		if b.TradingDay == 0 {
-			b.TradingDay = moon.TradingDay(b.Start)
+			b.TradingDay = live.TradingDay(b.Start)
 		}
 		out = append(out, b)
 	}
@@ -113,7 +113,7 @@ func scaleBars(bars []moon.Bar, mult float64, period int64, limit int) []moon.Ba
 	return dedup
 }
 
-func (h *HTTP) fetchOnce(ctx context.Context, symbol string, period int64, start, end time.Time, limit int, millis bool) ([]moon.Bar, error) {
+func (h *HTTP) fetchOnce(ctx context.Context, symbol string, period int64, start, end time.Time, limit int, millis bool) ([]live.Bar, error) {
 	periodLabel := periodString(period)
 	reqURL, err := expandURL(h.URL, symbol, periodLabel, start, end, limit, millis)
 	if err != nil {
@@ -146,7 +146,7 @@ func (h *HTTP) fetchOnce(ctx context.Context, symbol string, period int64, start
 	}
 	now := time.Now()
 	periodDur := time.Duration(period) * time.Second
-	bars := make([]moon.Bar, 0, len(dtos))
+	bars := make([]live.Bar, 0, len(dtos))
 	for _, d := range dtos {
 		tm, ok := d.openTime()
 		if !ok {
@@ -161,7 +161,7 @@ func (h *HTTP) fetchOnce(ctx context.Context, symbol string, period int64, start
 		}
 		high = max(high, max(open, close))
 		low = min(low, min(open, close))
-		bars = append(bars, moon.Bar{
+		bars = append(bars, live.Bar{
 			Start:  tm.Truncate(periodDur).Unix(),
 			Open:   open,
 			High:   high,
@@ -185,7 +185,7 @@ func (h *HTTP) fetchOnce(ctx context.Context, symbol string, period int64, start
 	return out, nil
 }
 
-func barsOverlap(bars []moon.Bar, start, end time.Time) bool {
+func barsOverlap(bars []live.Bar, start, end time.Time) bool {
 	if len(bars) == 0 {
 		return false
 	}

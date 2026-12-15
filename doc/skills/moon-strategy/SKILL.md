@@ -11,10 +11,10 @@ description: 使用 moon（Go 国内商品期货 tick 级交易/回测/实盘内
   module（例如 `example.com/mystrat`），可执行器 `cmd/bt` 由策略侧装配。
 - 依赖方向固定：`cmd/bt → 策略 module → moon`。不要在 moon 里加策略，
   也不要在策略里复制撮合/账户/成本逻辑。
-- **回测与实盘共用内核**：回测入口是 `moon.Run` / `moon.RunPortfolio`；
-  实盘入口是根包 `moon.NewLive`（纯 Go，只依赖 `QuoteFeed` / `Broker` 接口），
-  CTP 适配器在 `github.com/ztrade/moon/live/ctp`，无界面执行器在
-  `github.com/ztrade/moon/live/runner`。
+- **回测与实盘共用内核**：源码分为 `core/`（共享类型/工具）、`backtest/`（回测引擎/
+  TDFeed）、`live/`（实盘引擎及 ctp/history/runner 适配器）；根包 `moon` 是公共门面
+  （类型别名 + `moon.Run`/`moon.RunPortfolio`/`moon.NewLive` 入口），策略只 import
+  `github.com/ztrade/moon`，回测与实盘使用同一份 `moon.Strategy`/`moon.Context`。
 - **实盘不是回测撮合**：委托发往真实 `Broker`，止损/止盈由引擎本地盯 tick
   触发后按对手价超价发限价平仓单并追价；持仓/资金以柜台回报为准。
 - as-of 由 `Context` 的类型保证：策略只能通过 `History(n)` 看已收盘数据。

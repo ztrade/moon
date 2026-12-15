@@ -48,6 +48,17 @@ cmd/bt (策略仓库)  →  mystrat (策略仓库)  →  moon (本仓库)
 框架永不 import 策略。这样框架的 API 一旦稳定就能冻结，加策略不必动框架。
 框架逻辑约 **8k 行**（测试另计），`go test` 毫秒级全绿。
 
+目录按「共享内核 + 模式实现 + 适配器」拆分：
+
+```text
+core/       共享类型与工具：Strategy/Context、Tick/Bar、Spec、交易日历、统计、tick 合成
+backtest/   单品种/组合回测引擎、TDengine TDFeed、bar 缓存
+live/       实盘引擎（engine/exec/risk/feed_monitor/state）及其 ctp、history、runner 子包
+runner/     回测命令行执行器
+根包 moon   公共门面：类型别名 + Run/RunPortfolio/NewLive/NewTDFeed 入口，
+            策略只需 import github.com/ztrade/moon，回测与实盘共用同一份 Strategy/Context
+```
+
 ## 用法
 
 框架本身没有可执行文件，用策略仓库的 `bt`：
@@ -296,7 +307,7 @@ go test ./...   # 毫秒级
 任何能让策略偷看未来的改动都会让它失败。组合回测有对应的
 `TestPortfolioAsofTruncationInvariance`，另外用
 `TestPortfolioHistoryOfAsOf` 守住跨品种 `HistoryOf` 的右端。
-实盘引擎用 `live_test.go` 的假行情/假柜台覆盖下单、成交入账、本地止损/止盈、
+实盘引擎用 `live/engine_test.go` 的假行情/假柜台覆盖下单、成交入账、本地止损/止盈、
 今昨仓拆单、风控、冷却与追价（`TestLive*`）。
 
 ## 已知局限
