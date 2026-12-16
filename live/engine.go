@@ -36,6 +36,7 @@ type liveSymbol struct {
 	latest        Tick
 	hasTick       bool
 	lastTickAt    time.Time
+	addedAt       time.Time
 	tickSeq       int64
 	book          book
 	pos           BrokerPosition
@@ -379,7 +380,7 @@ func (e *LiveEngine) AddSymbols(symbols []LiveSymbol) error {
 		e.byContract[up] = sym
 		e.codes = append(e.codes, sym.key)
 		if e.ready {
-			sym.lastTickAt = now
+			sym.addedAt = now
 		}
 		contracts = append(contracts, sym.contract)
 	}

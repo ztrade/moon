@@ -223,6 +223,12 @@ func (e *LiveEngine) checkStaleSymbolsLocked(now time.Time) {
 	healthy := e.feedHealthySince
 	nowTs := now.Unix()
 	for _, sym := range e.symbols {
+		// Symbols in the catalog that have never produced a tick and hold no
+		// position are not active subscriptions (the UI/catalog can carry
+		// hundreds of contracts). Do not spam stale-feed errors for them.
+		if !sym.hasTick && sym.lastTickAt.IsZero() && sym.pos.TotalQty() == 0 && sym.book.empty() {
+			continue
+		}
 		startTs, inSession := TradingSessionStart(nowTs, sym.spec)
 		if issue := e.feedIssues[sym.key]; issue != nil {
 			if issue.Kind == "stale" {
@@ -243,6 +249,9 @@ func (e *LiveEngine) checkStaleSymbolsLocked(now time.Time) {
 		}
 		if healthy.After(base) {
 			base = healthy
+		}
+		if sym.addedAt.After(base) {
+			base = sym.addedAt
 		}
 		if now.Sub(base) <= maxAge {
 			continue

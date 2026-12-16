@@ -2055,3 +2055,29 @@ func TestLiveExitQtyClosesOnlyRequestedSide(t *testing.T) {
 		t.Fatalf("hedged close request = %+v, want sell close 1 lot only", reqs[0])
 	}
 }
+
+func TestLiveStaleMonitorSkipsInactiveCatalogSymbols(t *testing.T) {
+	strat := &liveTestStrat{name: "test"}
+	eng, _ := newLiveTestEngine(t, strat, func(cfg *LiveConfig) {
+		cfg.MaxTickAge = 20 * time.Millisecond
+		cfg.FeedFailureTimeout = time.Hour
+	})
+	eng.handleTick(liveTestTick(100, 99, 101, 100, liveTs(10, 0, 1)))
+	if err := eng.AddSymbols([]LiveSymbol{{
+		Key: "ap705", Symbol: "AP705", Contract: "AP705", Exchange: "CZCE",
+		Spec: liveTestSpec("CZCE"), TickSize: 1,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	sessNow := time.Date(2026, 12, 15, 10, 0, 0, 0, cst)
+	eng.mu.Lock()
+	eng.symbols["ap"].lastTickAt = sessNow.Add(-time.Second)
+	late := eng.symbols["ap705"]
+	late.addedAt = time.Time{}
+	eng.checkStaleSymbolsLocked(sessNow)
+	eng.mu.Unlock()
+	snap := eng.Snapshot()
+	if len(snap.FeedIssues) != 1 || snap.FeedIssues[0].Key != "ap" {
+		t.Fatalf("feed issues = %+v, want only active symbol ap", snap.FeedIssues)
+	}
+}
