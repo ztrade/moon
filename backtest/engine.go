@@ -45,6 +45,8 @@ type Config struct {
 	// Contract 具体合约代码（如 "fu2607"）。给定时 Spec.Rules 里按合约/月份
 	// 分化的费率与保证金才会生效；用主力连续回测时留空，只用品种默认值。
 	Contract string
+	// TickSize 可选最小变动价位（每手名义价口径），供策略通过 TickSizer 使用。
+	TickSize float64
 }
 
 // Result 回测结果。

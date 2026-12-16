@@ -19,6 +19,7 @@ type Position = core.Position
 type Trade = core.Trade
 type Context = core.Context
 type Strategy = core.Strategy
+type Order = core.Order
 type ParamDef = core.ParamDef
 type Params = core.Params
 type RiskStats = core.RiskStats
@@ -36,6 +37,13 @@ const (
 	ExitFlat   = core.ExitFlat
 	ExitSignal = core.ExitSignal
 	ExitEnd    = core.ExitEnd
+
+	OrderPending  = core.OrderPending
+	OrderWorking  = core.OrderWorking
+	OrderPartial  = core.OrderPartial
+	OrderFilled   = core.OrderFilled
+	OrderRejected = core.OrderRejected
+	OrderCanceled = core.OrderCanceled
 )
 
 var cst = time.FixedZone("CST", 8*3600)

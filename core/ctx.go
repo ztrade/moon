@@ -9,6 +9,13 @@ package core
 //
 // 同一套规则在能一次拿到全历史的研究脚本上算出 +0.15~0.23R，换成严格 as-of
 // 推进后是 0.000 —— 差别不在规则，在能不能偷看未来。这条接口就是为了让那种错误无法重演。
+// TickSizer is an optional Context extension exposing the contract tick size
+// in moon's per-lot notional price units. Strategies that think in ticks can
+// type-assert it without changing the required Context interface.
+type TickSizer interface {
+	TickSize() float64
+}
+
 type Context interface {
 	// History 返回当前品种最近 n 根已收盘 K 线（含当前根），不足则返回全部。
 	// 返回的是副本，调用方修改不会影响引擎。
@@ -47,6 +54,10 @@ type Context interface {
 	// PositionOf 指定品种的聚合净头寸。单品种下只有当前品种有仓；
 	// 组合回测用它查看其它品种的持仓。
 	PositionOf(symbol string) Position
+
+	// WorkingOrders 返回当前策略/品种仍在挂着的未成交委托快照。
+	// 回测与实盘都按同一口径提供；策略可用它撤单、重试或防止重复下单。
+	WorkingOrders() []Order
 
 	// Equity 当前权益（已实现 + 未实现，扣过手续费）。
 	// 组合回测是**共享账户**的总权益，包含所有品种的浮盈与保证金占用。

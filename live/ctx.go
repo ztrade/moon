@@ -1,6 +1,11 @@
 package live
 
-import "fmt"
+import (
+	"fmt"
+	"sort"
+
+	"github.com/ztrade/moon/core"
+)
 
 type liveActionKind int
 
@@ -242,3 +247,42 @@ func (c *liveContext) Log(format string, args ...any) {
 func (c *liveContext) Signal(format string, args ...any) {
 	c.e.signalLocked(c.sym.key, fmt.Sprintf(format, args...))
 }
+
+// WorkingOrders 返回当前策略关联到意图 ID 的活跃委托。
+func (c *liveContext) WorkingOrders() []core.Order {
+	ids := make([]int64, 0, len(c.e.intentClients))
+	for id := range c.e.intentClients {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	out := make([]core.Order, 0, len(ids))
+	for _, id := range ids {
+		merged := core.Order{ID: id}
+		found := false
+		for _, client := range c.e.intentClients[id] {
+			o, ok := c.e.findOrderLocked(client)
+			if !ok || !IsActiveOrderStatus(o.Status) || o.Filled >= o.Qty {
+				continue
+			}
+			found = true
+			merged.Symbol = o.Symbol
+			if o.Side == Buy {
+				merged.Dir = core.Long
+			} else {
+				merged.Dir = core.Short
+			}
+			merged.Close = o.Offset.IsClose()
+			merged.Price = o.Price
+			merged.Qty += o.Qty
+			merged.Filled += o.Filled
+			merged.Status = o.Status
+		}
+		if found {
+			out = append(out, merged)
+		}
+	}
+	return out
+}
+
+// TickSize implements core.TickSizer (already in moon notional units).
+func (c *liveContext) TickSize() float64 { return c.sym.tickSize }

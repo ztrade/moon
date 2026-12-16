@@ -221,3 +221,27 @@ func (c *ctxImpl) Log(format string, args ...any) {
 	}
 	fmt.Printf(format+"\n", args...)
 }
+
+// WorkingOrders 返回当前挂着的委托快照。
+func (c *ctxImpl) WorkingOrders() []Order {
+	out := make([]Order, 0, len(c.e.pend))
+	for _, o := range c.e.pend {
+		qty := int(o.qty)
+		if o.total > 0 {
+			qty = int(o.total)
+		}
+		price := 0.0
+		if o.typ == ordLimit {
+			price = o.limit
+		}
+		out = append(out, Order{
+			ID: o.id, Symbol: c.e.spec.Code, Dir: o.dir,
+			Close: o.kind == ordClose, Price: price, Qty: qty,
+			Stop: o.stop, Target: o.target, Status: OrderWorking,
+		})
+	}
+	return out
+}
+
+// TickSize implements core.TickSizer.
+func (c *ctxImpl) TickSize() float64 { return c.e.cfg.TickSize }

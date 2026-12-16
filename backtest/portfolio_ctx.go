@@ -201,3 +201,27 @@ func (c *portfolioCtx) Log(format string, args ...any) {
 	}
 	fmt.Printf(format+"\n", args...)
 }
+
+// WorkingOrders 返回当前品种挂着的委托快照。
+func (c *portfolioCtx) WorkingOrders() []Order {
+	out := make([]Order, 0, len(c.sym.pend))
+	for _, o := range c.sym.pend {
+		qty := int(o.qty)
+		if o.total > 0 {
+			qty = int(o.total)
+		}
+		price := 0.0
+		if o.typ == ordLimit {
+			price = o.limit
+		}
+		out = append(out, Order{
+			ID: o.id, Symbol: c.sym.code, Dir: o.dir,
+			Close: o.kind == ordClose, Price: price, Qty: qty,
+			Stop: o.stop, Target: o.target, Status: OrderWorking,
+		})
+	}
+	return out
+}
+
+// TickSize implements core.TickSizer.
+func (c *portfolioCtx) TickSize() float64 { return c.sym.tickSize }

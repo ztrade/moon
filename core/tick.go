@@ -21,10 +21,15 @@ type Level struct {
 type Tick struct {
 	// Symbol 实盘行情的合约代码（如 AP2701）。回测里 tick 源按品种隔离，
 	// 通常留空；实盘多品种共用一个行情流时用它区分来源。
-	Symbol string
-	Ts     float64 // 秒（含小数，500ms 快照需要毫秒精度）
-	Last   float64 // 最新价
-	Volume float64 // 累计成交量（交易日累计，合成 bar 时靠 TradingDay 判断重置）
+	Symbol       string
+	Ts           float64 // 秒（含小数，500ms 快照需要毫秒精度）
+	Last         float64 // 最新价
+	Open         float64 // 当日开盘价（可选）
+	High         float64 // 当日最高价（可选）
+	Low          float64 // 当日最低价（可选）
+	PreClose     float64 // 昨收/昨结（可选）
+	Volume       float64 // 累计成交量（交易日累计，合成 bar 时靠 TradingDay 判断重置）
+	OpenInterest float64 // 持仓量（可选）
 	// TradingDay 交易所交易日（如 "20261119"）。
 	TradingDay string
 	// UpperLimit/LowerLimit 涨跌停价；0 表示未知（回测数据通常不带）。

@@ -10,6 +10,16 @@ type ParamDef struct {
 	Name    string
 	Desc    string
 	Default float64
+	// Attr carries optional UI/runner metadata such as label, unit, kind,
+	// min, max and step. It is intentionally generic so core stays free of
+	// presentation dependencies.
+	Attr map[string]string
+}
+
+// DescribedStrategy is an optional interface for strategies that expose a
+// human-readable description to hosts and UIs.
+type DescribedStrategy interface {
+	Description() string
 }
 
 // Params 参数集合。未给出的键回落到 Default（由 Engine 在 Init 前补齐）。

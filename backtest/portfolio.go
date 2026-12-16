@@ -25,6 +25,8 @@ type SymbolConfig struct {
 	// Contract 同 Config.Contract：给定时启用该品种 Spec.Rules 的
 	// 按合约/月份覆盖，仅影响费率/保证金，不改变价格序列。
 	Contract string
+	// TickSize 可选最小变动价位（每手名义价口径）。
+	TickSize float64
 }
 
 // PortfolioConfig 组合回测配置。
@@ -125,12 +127,13 @@ func RunPortfolio(s Strategy, cfg PortfolioConfig) (*Result, error) {
 	for i := range cfg.Symbols {
 		sc := &cfg.Symbols[i]
 		ps := &pSym{
-			code:    sc.Spec.Code,
-			spec:    sc.Spec.Effective(sc.Contract),
-			bars:    sc.Bars,
-			feed:    sc.Feed,
-			k:       -1,
-			closedK: -1,
+			code:     sc.Spec.Code,
+			spec:     sc.Spec.Effective(sc.Contract),
+			bars:     sc.Bars,
+			feed:     sc.Feed,
+			tickSize: sc.TickSize,
+			k:        -1,
+			closedK:  -1,
 		}
 		pe.syms = append(pe.syms, ps)
 		pe.index[ps.code] = ps
@@ -209,10 +212,11 @@ type pEvent struct {
 
 // pSym 组合回测中一个品种的全部状态：行情游标、持仓簿、委托队列与规格。
 type pSym struct {
-	code string
-	spec Spec
-	bars []Bar
-	feed TickFeed
+	code     string
+	spec     Spec
+	bars     []Bar
+	feed     TickFeed
+	tickSize float64
 
 	// k 当前 bar（-1 未开始，len(Bars) 表示尾段）；barClosed 表示第 k 根
 	// 的收盘事件已经生成；closedK 是截至当前事件时刻最后一根**已收盘** bar。
