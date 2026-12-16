@@ -87,6 +87,7 @@ func IsActiveOrderStatus(status string) bool {
 // 乘数换算回柜台原始报价。
 type OrderRequest struct {
 	ClientID   string
+	OrderRef   string // 可选：调用方预分配的 CTP OrderRef（最多 12 位数字）
 	Symbol     string // 柜台合约代码，如 AP2701
 	Exchange   string
 	Side       Side

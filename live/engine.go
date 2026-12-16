@@ -52,6 +52,7 @@ type liveOrderMeta struct {
 	stop     float64
 	target   float64
 	intentID int64
+	orderRef string
 }
 
 type livePendingExit struct {

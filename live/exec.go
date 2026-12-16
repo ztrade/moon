@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -106,7 +107,7 @@ func (e *LiveEngine) applyCloseActionLocked(sym *liveSymbol, a liveAction) {
 		if dir < 0 {
 			side = Buy
 		}
-		clients, err := e.submitCloseOrderLocked(sym, side, 0, int(n), "策略平仓", e.strategyID, false, true)
+		clients, err := e.submitCloseOrderLocked(sym, side, 0, int(n), "策略平仓", e.strategyID, false, true, nil)
 		if err != nil {
 			e.logLocked("warn", "%s 平仓失败：%v", sym.key, err)
 			continue
@@ -384,7 +385,7 @@ func (e *LiveEngine) closeDateQtyLocked(sym *liveSymbol, side Side) (today, yest
 // ---- 报单与撤单 ----
 
 func (e *LiveEngine) submitCloseOrderLocked(sym *liveSymbol, side Side, price float64, qty int,
-	reason, strategyID string, bypass, market bool,
+	reason, strategyID string, bypass, market bool, meta *liveOrderMeta,
 ) ([]string, error) {
 	if qty <= 0 {
 		return nil, fmt.Errorf("数量必须大于 0")
@@ -403,11 +404,12 @@ func (e *LiveEngine) submitCloseOrderLocked(sym *liveSymbol, side Side, price fl
 	if sym.exchange == "SHFE" || sym.exchange == "INE" {
 		today, yesterday := e.closeDateQtyLocked(sym, side)
 		if today > 0 && yesterday > 0 && qty > today && qty <= today+yesterday {
-			c1, err := e.submitWithPriceLocked(sym, side, OffsetCloseToday, price, today, reason, strategyID, bypass, nil)
+			meta1, meta2 := splitOrderMeta(meta)
+			c1, err := e.submitWithPriceLocked(sym, side, OffsetCloseToday, price, today, reason, strategyID, bypass, meta1)
 			if err != nil {
 				return nil, err
 			}
-			c2, err := e.submitWithPriceLocked(sym, side, OffsetCloseYesterday, price, qty-today, reason, strategyID, bypass, nil)
+			c2, err := e.submitWithPriceLocked(sym, side, OffsetCloseYesterday, price, qty-today, reason, strategyID, bypass, meta2)
 			if err != nil {
 				return []string{c1}, err
 			}
@@ -422,17 +424,32 @@ func (e *LiveEngine) submitCloseOrderLocked(sym *liveSymbol, side Side, price fl
 		default:
 			offset = OffsetClose
 		}
-		c, err := e.submitWithPriceLocked(sym, side, offset, price, qty, reason, strategyID, bypass, nil)
+		c, err := e.submitWithPriceLocked(sym, side, offset, price, qty, reason, strategyID, bypass, meta)
 		if err != nil {
 			return nil, err
 		}
 		return []string{c}, nil
 	}
-	c, err := e.submitWithPriceLocked(sym, side, OffsetClose, price, qty, reason, strategyID, bypass, nil)
+	c, err := e.submitWithPriceLocked(sym, side, OffsetClose, price, qty, reason, strategyID, bypass, meta)
 	if err != nil {
 		return nil, err
 	}
 	return []string{c}, nil
+}
+
+func splitOrderMeta(meta *liveOrderMeta) (*liveOrderMeta, *liveOrderMeta) {
+	if meta == nil || meta.orderRef == "" {
+		return meta, meta
+	}
+	base, err := strconv.ParseUint(meta.orderRef, 10, 64)
+	if err != nil {
+		return meta, meta
+	}
+	m1 := *meta
+	m2 := *meta
+	m1.orderRef = strconv.FormatUint(base, 10)
+	m2.orderRef = strconv.FormatUint(base+1, 10)
+	return &m1, &m2
 }
 
 func (e *LiveEngine) submitWithPriceLocked(sym *liveSymbol, side Side, offset Offset,
@@ -561,8 +578,12 @@ func (e *LiveEngine) submitWithPriceLocked(sym *liveSymbol, side Side, offset Of
 	}
 	idx := len(e.orders) - 1
 	e.emitOrderLocked(sym, e.orders[idx])
+	orderRef := ""
+	if meta != nil {
+		orderRef = meta.orderRef
+	}
 	err := e.cfg.Broker.PlaceOrder(OrderRequest{
-		ClientID: clientID, Symbol: sym.contract, Exchange: sym.exchange,
+		ClientID: clientID, OrderRef: orderRef, Symbol: sym.contract, Exchange: sym.exchange,
 		Side: side, Offset: offset, Price: price, Qty: qty,
 		Reason: reason, StrategyID: strategyID,
 	})

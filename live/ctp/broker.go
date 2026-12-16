@@ -45,6 +45,7 @@ type Broker struct {
 	sessionID             int
 	tradingDay            string
 	orderRef              atomic.Uint64
+	reservedRefs          map[uint64]bool
 	requestID             atomic.Int32
 	byClient              map[string]*orderState
 	byRef                 map[orderKey]*orderState
@@ -109,6 +110,8 @@ type orderKey struct {
 	orderRef  string
 }
 
+const maxOrderRefValue uint64 = 999_999_999_999
+
 // NewBroker 创建 CTP 交易适配器。
 func NewBroker(cfg Config, symbols []Symbol) *Broker {
 	b := &Broker{
@@ -120,6 +123,7 @@ func NewBroker(cfg Config, symbols []Symbol) *Broker {
 		byClient:     make(map[string]*orderState),
 		byRef:        make(map[orderKey]*orderState),
 		bySys:        make(map[string]*orderState),
+		reservedRefs: make(map[uint64]bool),
 		cancelStates: make(map[int]*cancelState),
 		syncCh:       make(chan struct{}),
 	}
@@ -146,6 +150,16 @@ func (b *Broker) symbolInfo(symbol string) Symbol {
 	s := b.symbols[symbol]
 	b.mu.Unlock()
 	return s
+}
+
+// OrderRef returns the CTP order reference assigned to clientID, if known.
+func (b *Broker) OrderRef(clientID string) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if st := b.byClient[clientID]; st != nil {
+		return st.orderRef
+	}
+	return ""
 }
 
 func (b *Broker) Events() <-chan live.BrokerEvent { return b.events }
@@ -214,6 +228,7 @@ func (b *Broker) Start(ctx context.Context) error {
 	b.frontID, b.sessionID = 0, 0
 	b.tradingDay = ""
 	b.orderRef.Store(0)
+	b.reservedRefs = make(map[uint64]bool)
 	b.requestID.Store(0)
 	b.posReady, b.accountReady = false, false
 	b.syncCh = make(chan struct{})
@@ -241,7 +256,7 @@ func (b *Broker) Start(ctx context.Context) error {
 	api := zctp.TdCreateFtdcTraderApi(flowPath, b.cfg.Production)
 	spi := &tdSpi{CThostFtdcTraderSpiBase: &zctp.CThostFtdcTraderSpiBase{}, b: b}
 	api.RegisterSpi(spi)
-	api.SubscribePrivateTopic(zctp.THOST_TERT_QUICK)
+	api.SubscribePrivateTopic(zctp.THOST_TERT_QUICK, 1)
 	api.SubscribePublicTopic(zctp.THOST_TERT_QUICK)
 	for _, front := range splitFronts(b.cfg.TDFront) {
 		api.RegisterFront(front)
@@ -310,6 +325,31 @@ func (b *Broker) Close() error {
 	return nil
 }
 
+// ReserveOrderRefs reserves count consecutive CTP OrderRefs and returns the
+// first one. The broker counter is advanced immediately so concurrent auto
+// orders stay above the reserved range.
+func (b *Broker) ReserveOrderRefs(count uint64) (uint64, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || !b.ready || b.api == nil {
+		return 0, fmt.Errorf("ctp td: trader is not ready")
+	}
+	if count == 0 {
+		count = 1
+	}
+	cur := b.orderRef.Load()
+	if cur+count > maxOrderRefValue {
+		return 0, fmt.Errorf("ctp td: order ref exhausted")
+	}
+	base := cur + 1
+	b.orderRef.Store(cur + count)
+	b.reservedRefs = make(map[uint64]bool, count)
+	for n := uint64(0); n < count; n++ {
+		b.reservedRefs[base+n] = true
+	}
+	return base, nil
+}
+
 // PlaceOrder sends a limit order at req.Price.
 func (b *Broker) PlaceOrder(req live.OrderRequest) error {
 	b.mu.Lock()
@@ -317,7 +357,21 @@ func (b *Broker) PlaceOrder(req live.OrderRequest) error {
 		b.mu.Unlock()
 		return fmt.Errorf("ctp td: trader is not ready")
 	}
-	ref := strconv.FormatUint(b.orderRef.Add(1), 10)
+	ref := strings.TrimSpace(req.OrderRef)
+	if ref == "" {
+		ref = strconv.FormatUint(b.orderRef.Add(1), 10)
+	} else if n, err := strconv.ParseUint(ref, 10, 64); err == nil {
+		cur := b.orderRef.Load()
+		switch {
+		case n > cur:
+			b.orderRef.Store(n)
+		case b.reservedRefs[n]:
+			delete(b.reservedRefs, n)
+		default:
+			b.mu.Unlock()
+			return fmt.Errorf("ctp td: order ref %d is not greater than current %d", n, cur)
+		}
+	}
 	exchangeID := b.symbols[req.Symbol].Exchange
 	if exchangeID == "" {
 		exchangeID = req.Exchange

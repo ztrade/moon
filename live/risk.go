@@ -197,7 +197,7 @@ func (e *LiveEngine) startPendingExitLocked(sym *liveSymbol, side Side, qty int,
 	if !ok {
 		return false, fmt.Errorf("%s 尚无行情", sym.key)
 	}
-	if _, err := e.submitCloseOrderLocked(sym, side, price, qty, reason, "risk", true, false); err != nil {
+	if _, err := e.submitCloseOrderLocked(sym, side, price, qty, reason, "risk", true, false, nil); err != nil {
 		return false, err
 	}
 	now := time.Now()
@@ -467,7 +467,7 @@ func (e *LiveEngine) chasePendingExitsLocked(now time.Time) {
 				p.Key, p.Reason, e.cfg.Risk.StopChaseMaxSlipTicks)
 			continue
 		}
-		if _, err := e.submitCloseOrderLocked(sym, p.Side, next, p.Qty, p.Reason, "risk", true, false); err != nil {
+		if _, err := e.submitCloseOrderLocked(sym, p.Side, next, p.Qty, p.Reason, "risk", true, false, nil); err != nil {
 			e.logLocked("warn", "%s %s追价报单失败：%v", p.Key, p.Reason, err)
 			p.NextChaseAt = now.Add(time.Second)
 			continue
@@ -487,7 +487,7 @@ func (e *LiveEngine) submitAggressiveExitLocked(sym *liveSymbol, side Side, qty 
 	if !ok {
 		return fmt.Errorf("%s 尚无行情", sym.key)
 	}
-	_, err := e.submitCloseOrderLocked(sym, side, price, qty, reason, "risk", true, false)
+	_, err := e.submitCloseOrderLocked(sym, side, price, qty, reason, "risk", true, false, nil)
 	return err
 }
 
@@ -521,7 +521,7 @@ func (e *LiveEngine) flattenLocked(reason string) {
 			if fresh {
 				price, ok := e.aggressiveExitPriceLocked(sym, side)
 				if ok {
-					if _, err := e.submitCloseOrderLocked(sym, side, price, qty, reason, "risk", true, false); err != nil {
+					if _, err := e.submitCloseOrderLocked(sym, side, price, qty, reason, "risk", true, false, nil); err != nil {
 						e.logLocked("error", "%s 平仓报单失败：%v", sym.key, err)
 					} else {
 						p.Attempts = 1
