@@ -76,6 +76,10 @@ type Context interface {
 	// ExitAll 当前品种全部平仓（多空都平）。
 	ExitAll() (int64, error)
 
+	// ExitQty 平掉当前品种指定方向 qty 手：dir=1 平多、dir=-1 平空。
+	// 与 ExitPart/ExitAll 不同，它只减少指定方向，不会动另一方向。
+	ExitQty(dir int, qty int) (int64, error)
+
 	// Cancel 按委托 ID 撤销一张还没成交的委托。ID 全组合唯一，
 	// 组合回测里可以撤销其它品种的挂单。已成交或已作废的返回错误。
 	Cancel(id int64) error

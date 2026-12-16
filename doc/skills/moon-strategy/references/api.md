@@ -27,6 +27,21 @@ func (p Params) F(k string) float64
 func (p Params) I(k string) int
 ```
 
+可选的状态恢复接口（实盘 `StatePath` 非空时生效）：
+
+```go
+type StatefulStrategy interface {
+	Strategy
+	SaveState() ([]byte, error)
+	LoadState(data []byte) error
+}
+```
+
+- `SaveState` 返回策略内部状态（必须是合法 JSON）；实盘引擎把它原样存入状态文件，
+  在 `Init` 之后、开始行情前调用 `LoadState`。状态按策略名隔离，换策略不会误用。
+- `SaveState` 失败会保留旧状态文件；`LoadState` 失败会拒绝启动，避免状态不一致时交易。
+- 只用 `History(n)` 现算指标的策略不需要实现该接口；维护增量指标/内部计数器的策略才需要。
+
 - `Name()` 应与 `moon.Register` 的键一致，runner 用键查找策略。
 - `ParamSpec()` 用于补齐默认值与文档化；未声明的参数不会自动出现。
 - `Init` 在回测开始前调用一次；参数已由 `FillDefaults` 补齐。
@@ -484,7 +499,8 @@ type Broker interface {
     `Spec` 口径同回测，`TickSize` 是 moon 每手名义价量纲（原始 tick × `Spec.Mult`）。
   - `Feed` / `Broker` / 可选 `History`；`ReadOnly` 只读盯盘；其余风险/手数参数与
     `Config` 同口径，`Risk LiveRisk` 控制实盘风控。
-  - `StatePath` 持久化本地持仓簿与保护性止损/止盈（重启后首次持仓快照到达时恢复）；
+  - `StatePath` 持久化本地持仓簿、保护性止损/止盈与策略状态（重启后首次持仓快照
+    到达时恢复持仓数据；实现 `StatefulStrategy` 时策略状态在 `Init` 后立即恢复）；
     `SyncTimeout` 默认 30s，启动等待初始持仓/资金对账的超时。
   - `FeedRetryDelay`（默认 1s）与 `FeedFailureTimeout`（默认 5s）控制行情故障后的
     指数退避重试与有持仓异常超时的风控处置；`MaxTickAge`（默认 5s）拒绝过期报价下单。

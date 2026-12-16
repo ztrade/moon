@@ -21,6 +21,18 @@ func (p Params) F(k string) float64 { return p[k] }
 // I 取整型参数，缺失返回 0。
 func (p Params) I(k string) int { return int(p[k]) }
 
+// StatefulStrategy 可选接口：策略内部状态需要跨进程重启恢复时实现。
+//
+// SaveState 返回的字节由调用方（如实盘引擎）持久化；LoadState 在策略
+// Init 之后、开始接收行情之前调用。实盘引擎要求返回值是合法 JSON，并会
+// 把它原样嵌入状态文件。不要在状态里保存无法重建的指针/函数；SaveState
+// 与 LoadState 在引擎锁内调用，不能回调引擎方法。
+type StatefulStrategy interface {
+	Strategy
+	SaveState() ([]byte, error)
+	LoadState(data []byte) error
+}
+
 // Strategy 策略接口。
 //
 // 两个回调，对应两种决策粒度：

@@ -16,6 +16,7 @@ type liveAction struct {
 	id     int64
 	symKey string
 	dir    int
+	qty    int
 	limit  bool
 	px     float64
 	stop   float64
@@ -172,6 +173,23 @@ func (c *liveContext) ExitPart(frac float64) (int64, error) {
 
 func (c *liveContext) ExitAll() (int64, error) {
 	return c.ExitPart(1)
+}
+
+// ExitQty closes qty lots of one position side: dir=1 closes long (sell),
+// dir=-1 closes short (buy). Unlike ExitPart it never touches the opposite
+// side, which is required when the account holds both long and short legs.
+func (c *liveContext) ExitQty(dir, qty int) (int64, error) {
+	if dir != 1 && dir != -1 {
+		return 0, fmt.Errorf("moon: bad dir %d", dir)
+	}
+	if qty <= 0 {
+		return 0, fmt.Errorf("moon: qty must be > 0")
+	}
+	id := c.e.nextIntentIDLocked()
+	c.acts = append(c.acts, liveAction{
+		kind: liveActClose, id: id, symKey: c.sym.key, dir: dir, qty: qty,
+	})
+	return id, nil
 }
 
 func (c *liveContext) Cancel(id int64) error {

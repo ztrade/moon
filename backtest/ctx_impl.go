@@ -183,6 +183,16 @@ func (c *ctxImpl) ExitAll() (int64, error) {
 	return c.submit(&order{kind: ordClose, typ: ordMarket, frac: 1})
 }
 
+func (c *ctxImpl) ExitQty(dir int, qty int) (int64, error) {
+	if dir != 1 && dir != -1 {
+		return 0, fmt.Errorf("moon: bad dir %d", dir)
+	}
+	if qty <= 0 {
+		return 0, fmt.Errorf("moon: qty must be > 0")
+	}
+	return c.submit(&order{kind: ordClose, dir: Dir(dir), typ: ordMarket, qty: float64(qty)})
+}
+
 // SetStops 设置所有持仓的止损/止盈（多笔时统一设置）。
 //
 // ★ 传 0 就是**取消**该项，不是「保持不变」——这是接口约定。

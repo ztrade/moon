@@ -17,6 +17,7 @@ type Position = core.Position
 type Trade = core.Trade
 type Context = core.Context
 type Strategy = core.Strategy
+type StatefulStrategy = core.StatefulStrategy
 type ParamDef = core.ParamDef
 type Params = core.Params
 

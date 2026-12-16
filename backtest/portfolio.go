@@ -559,6 +559,18 @@ func (pe *portfolioEngine) fillOrder(s *pSym, t Tick, o *order) fillResult {
 	}
 
 	if o.kind == ordClose {
+		if o.qty > 0 {
+			dir := int(o.dir)
+			if dir != 1 && dir != -1 {
+				return fillDrop
+			}
+			n := math.Floor(math.Min(o.qty, s.book.lots(dir)) + 1e-9)
+			if n < 1 {
+				return fillDrop
+			}
+			pe.closeLots(s, t, dir, n, ExitSignal)
+			return fillDone
+		}
 		done := false
 		for _, dir := range []int{1, -1} {
 			if n := pe.partLots(s, dir, o.frac); n >= 1 {

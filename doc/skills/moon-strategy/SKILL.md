@@ -54,8 +54,9 @@ eng.Start(ctx)
   的柜台也必须先推送 `EventPositions` 与 `EventAccount`；`SyncBroker`（CTP 已实现）
   还要求 `Synced()` 关闭。`SyncTimeout` 默认 30s，超时拒绝启动；启动失败会复位
   状态以便同一引擎重试，对账超时不会关闭柜台连接。
-- `LiveConfig.StatePath` 持久化本地持仓簿与保护性止损/止盈，重启后按柜台持仓
-  恢复；持仓已平则丢弃旧保护价。未配置时启动日志告警。
+- `LiveConfig.StatePath` 持久化本地持仓簿、保护性止损/止盈与策略状态；策略实现
+  `moon.StatefulStrategy`（`SaveState` / `LoadState`）时，内部状态也随重启恢复，
+  持仓已平则丢弃旧保护价。未配置时启动日志告警。
 
 ### 无界面独立运行
 
@@ -77,7 +78,7 @@ func main() { liverunner.Main() }
 
 配置模板见仓库 `moon-live.example.json`；`history_url` 可配置 HTTP 历史 K 线预热
 （`live/history.NewHTTP`，返回原始报价会按乘数换算）；`state_file` 默认
-`moon-live-state.json` 保存重启恢复所需的保护价；`sync_timeout_seconds` 默认 30。`symbols[].tick_size` 填交易所原始
+`moon-live-state.json` 保存重启恢复所需的保护价与策略状态；`sync_timeout_seconds` 默认 30。`symbols[].tick_size` 填交易所原始
 最小变动价位，runner 会按品种乘数换算；`risk` 字段名见示例。`live/ctp` 需要
 cgo/g++ 与 CTP Linux64 动态库，`go env -w CGO_LDFLAGS_ALLOW='-l:.*'`，运行时
 设置 `LD_LIBRARY_PATH`（与 supermoon 相同）。

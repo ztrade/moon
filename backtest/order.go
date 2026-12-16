@@ -47,6 +47,7 @@ type order struct {
 	stop   float64
 	target float64
 	frac   float64
+	qty    float64
 }
 
 // limitTouchable 限价是否已经可以成交：看**对手盘**而不是最新价。

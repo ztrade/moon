@@ -172,6 +172,8 @@ type LiveEngine struct {
 }
 
 // NewLive 创建实盘引擎。策略需由调用方完成参数补齐与 Init（与 moon.Run 一致）。
+// 若配置了 StatePath 且状态文件存在，会在返回前通过 StatefulStrategy.LoadState
+// 恢复策略内部状态（恢复失败返回错误）。
 func NewLive(s Strategy, cfg LiveConfig) (*LiveEngine, error) {
 	if s == nil {
 		return nil, fmt.Errorf("moon: nil strategy")
@@ -267,9 +269,11 @@ func NewLive(s Strategy, cfg LiveConfig) (*LiveEngine, error) {
 	}
 	sort.Strings(e.codes)
 	e.logLocked("info", "实盘引擎初始化：%d 个合约，策略 %s，周期 %ds", len(e.codes), s.Name(), cfg.BarSeconds)
-	e.loadStateLocked()
+	if err := e.loadStateLocked(); err != nil {
+		return nil, err
+	}
 	if e.cfg.StatePath == "" {
-		e.logLocked("warn", "未配置 StatePath：重启后无法恢复已有持仓的本地止损/止盈")
+		e.logLocked("warn", "未配置 StatePath：重启后无法恢复已有持仓的本地止损/止盈与策略状态")
 	}
 	return e, nil
 }
@@ -736,6 +740,7 @@ func (e *LiveEngine) housekeeping() {
 			e.retryFeedIssuesLocked(now)
 			e.markPositionsLocked()
 			e.checkRiskLocked(now)
+			e.saveStateLocked()
 			e.mu.Unlock()
 		}
 	}
@@ -906,6 +911,9 @@ func (e *LiveEngine) runStrategyLocked(sym *liveSymbol, tick *Tick, isBar bool, 
 			e.str.OnBar(ctx)
 		} else {
 			e.str.OnTick(ctx)
+		}
+		if _, ok := e.str.(StatefulStrategy); ok {
+			e.stateDirty = true
 		}
 	}()
 	e.applyActionsLocked(sym, ctx.acts)

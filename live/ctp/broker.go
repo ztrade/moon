@@ -128,7 +128,7 @@ func NewBroker(cfg Config, symbols []Symbol) *Broker {
 		syncCh:       make(chan struct{}),
 	}
 	for _, s := range symbols {
-		b.symbols[s.ID] = s
+		b.symbols[ctpSymbolKey(s.ID)] = s
 	}
 	return b
 }
@@ -137,7 +137,8 @@ func (b *Broker) Name() string { return "CTP 交易" }
 
 func (b *Broker) multiplier(symbol string) float64 {
 	b.mu.Lock()
-	m := b.symbols[symbol].Multiplier
+	_, info := b.findSymbolLocked(symbol)
+	m := info.Multiplier
 	b.mu.Unlock()
 	if m <= 0 {
 		return 1
@@ -147,7 +148,7 @@ func (b *Broker) multiplier(symbol string) float64 {
 
 func (b *Broker) symbolInfo(symbol string) Symbol {
 	b.mu.Lock()
-	s := b.symbols[symbol]
+	_, s := b.findSymbolLocked(symbol)
 	b.mu.Unlock()
 	return s
 }
@@ -372,17 +373,22 @@ func (b *Broker) PlaceOrder(req live.OrderRequest) error {
 			return fmt.Errorf("ctp td: order ref %d is not greater than current %d", n, cur)
 		}
 	}
-	exchangeID := b.symbols[req.Symbol].Exchange
+	_, info := b.findSymbolLocked(req.Symbol)
+	orderSymbol := strings.TrimSpace(info.ID)
+	if orderSymbol == "" {
+		orderSymbol = strings.TrimSpace(req.Symbol)
+	}
+	exchangeID := info.Exchange
 	if exchangeID == "" {
 		exchangeID = req.Exchange
 	}
-	mult := b.symbols[req.Symbol].Multiplier
+	mult := info.Multiplier
 	if mult <= 0 {
 		mult = 1
 	}
 	frontID, sessionID := b.frontID, b.sessionID
 	st := &orderState{
-		clientID: req.ClientID, orderRef: ref, symbol: req.Symbol,
+		clientID: req.ClientID, orderRef: ref, symbol: orderSymbol,
 		exchangeID: exchangeID,
 		side:       req.Side, offset: req.Offset, price: req.Price, qty: req.Qty,
 		reason: req.Reason, strategyID: req.StrategyID,
@@ -397,7 +403,7 @@ func (b *Broker) PlaceOrder(req live.OrderRequest) error {
 
 	order := &zctp.CThostFtdcInputOrderField{
 		BrokerID: brokerID, InvestorID: userID, UserID: userID,
-		InstrumentID: req.Symbol, ExchangeID: exchangeID, OrderRef: ref,
+		InstrumentID: orderSymbol, ExchangeID: exchangeID, OrderRef: ref,
 		OrderPriceType:      '2', // limit
 		Direction:           directionByte(req.Side),
 		CombOffsetFlag:      offsetFlag(req.Offset),
@@ -422,7 +428,7 @@ func (b *Broker) PlaceOrder(req live.OrderRequest) error {
 		return fmt.Errorf("ctp td: ReqOrderInsert returned %d", ret)
 	}
 	b.logInfo("报单已发送 %s %s %s %d@%.3f ref=%s",
-		req.ClientID, req.Symbol, req.Side, req.Qty, req.Price, ref)
+		req.ClientID, orderSymbol, req.Side, req.Qty, req.Price, ref)
 	return nil
 }
 
@@ -452,7 +458,8 @@ func (b *Broker) sendCancel(clientID string, attempt int) error {
 	frontID, sessionID := b.frontID, b.sessionID
 	exchangeID := st.exchangeID
 	if exchangeID == "" {
-		exchangeID = b.symbols[st.symbol].Exchange
+		_, info := b.findSymbolLocked(st.symbol)
+		exchangeID = info.Exchange
 	}
 	// Use the fixed-width OrderSysID returned by CTP when available. Some
 	// fronts compare this field verbatim, including its padding.
@@ -1238,9 +1245,12 @@ func (b *Broker) publishInstruments() {
 	}
 	b.instrumentEmitted = len(out)
 	for _, in := range out {
-		cur := b.symbols[in.Symbol]
-		if cur.ID == "" {
-			cur.ID = in.Symbol
+		canonical := ctpSymbolKey(in.Symbol)
+		key, cur := b.findSymbolLocked(in.Symbol)
+		if rawID := strings.TrimSpace(in.Symbol); rawID != "" {
+			// Keep the exchange/counter's exact InstrumentID spelling for
+			// order placement; canonical keys are only for lookup.
+			cur.ID = rawID
 		}
 		if cur.Name == "" {
 			cur.Name = in.Name
@@ -1257,7 +1267,10 @@ func (b *Broker) publishInstruments() {
 		if in.TickSize > 0 {
 			cur.TickSize = in.TickSize
 		}
-		b.symbols[in.Symbol] = cur
+		if key != canonical {
+			delete(b.symbols, key)
+		}
+		b.symbols[canonical] = cur
 	}
 	b.mu.Unlock()
 	if len(out) == 0 {
@@ -1638,6 +1651,27 @@ func (s *tdSpi) OnRspQryInstrument(p *zctp.CThostFtdcInstrumentField, info *zctp
 	}
 }
 
+func ctpSymbolKey(symbol string) string {
+	return strings.ToUpper(strings.TrimSpace(symbol))
+}
+
+func (b *Broker) findSymbolLocked(symbol string) (string, Symbol) {
+	key := ctpSymbolKey(symbol)
+	if s, ok := b.symbols[key]; ok {
+		return key, s
+	}
+	raw := strings.TrimSpace(symbol)
+	if s, ok := b.symbols[raw]; ok {
+		return raw, s
+	}
+	for k, s := range b.symbols {
+		if strings.EqualFold(k, key) {
+			return k, s
+		}
+	}
+	return key, Symbol{}
+}
+
 // ctpText guards against a field that arrived as raw GBK instead of the
 // wrapper's usual UTF-8 conversion. Invalid UTF-8 is decoded as GBK once.
 func ctpText(s string) string {
@@ -1715,10 +1749,11 @@ func (s *tdSpi) OnRspQryOrder(p *zctp.CThostFtdcOrderField, info *zctp.CThostFtd
 			exchange := strings.TrimSpace(p.ExchangeID)
 			strategyID := ""
 			s.b.mu.Lock()
+			_, info := s.b.findSymbolLocked(symbol)
 			if exchange == "" {
-				exchange = s.b.symbols[symbol].Exchange
+				exchange = info.Exchange
 			}
-			mult := s.b.symbols[symbol].Multiplier
+			mult := info.Multiplier
 			if mult <= 0 {
 				mult = 1
 			}

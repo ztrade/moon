@@ -94,6 +94,25 @@ func (e *LiveEngine) applyOpenActionLocked(sym *liveSymbol, a liveAction) {
 }
 
 func (e *LiveEngine) applyCloseActionLocked(sym *liveSymbol, a liveAction) {
+	if a.qty > 0 {
+		if a.dir != 1 && a.dir != -1 {
+			e.logLocked("warn", "%s 平仓失败：方向无效 %d", sym.key, a.dir)
+			return
+		}
+		side := Sell
+		if a.dir < 0 {
+			side = Buy
+		}
+		clients, err := e.submitCloseOrderLocked(sym, side, 0, a.qty, "策略平仓", e.strategyID, false, true, nil)
+		if err != nil {
+			e.logLocked("warn", "%s 平仓失败：%v", sym.key, err)
+			return
+		}
+		if a.id > 0 {
+			e.intentClients[a.id] = append(e.intentClients[a.id], clients...)
+		}
+		return
+	}
 	for _, dir := range []int{1, -1} {
 		total := sym.book.lots(dir)
 		if total < 1 {
@@ -311,6 +330,20 @@ func (e *LiveEngine) positionLimitLocked(key string) int {
 	return 0
 }
 
+func (e *LiveEngine) pendingOpenQtyLocked(sym *liveSymbol) int {
+	pending := 0
+	for _, o := range e.orders {
+		if !strings.EqualFold(strings.TrimSpace(o.Symbol), sym.contract) {
+			continue
+		}
+		if o.Offset != OffsetOpen || !IsActiveOrderStatus(o.Status) || o.Filled >= o.Qty {
+			continue
+		}
+		pending += o.Qty - o.Filled
+	}
+	return pending
+}
+
 func (e *LiveEngine) totalPositionLocked(sym *liveSymbol) int {
 	n := int(math.Floor(sym.book.lots(1) + sym.book.lots(-1) + 1e-9))
 	if sym.hasPos {
@@ -318,7 +351,7 @@ func (e *LiveEngine) totalPositionLocked(sym *liveSymbol) int {
 			n = p
 		}
 	}
-	return n
+	return n + e.pendingOpenQtyLocked(sym)
 }
 
 func (e *LiveEngine) availableCloseQtyLocked(sym *liveSymbol, side Side) int {

@@ -370,9 +370,11 @@ bt -dump-spec > specs/specs.json             # 导出内置表作为模板
   查询回来前按空持仓/初始权益算手数和风控。启动失败会复位 `started/ready` 允许
   同一引擎重试；对账超时保持柜台连接以继续查询。查询回来的当日历史成交
   （`EventFills`）只补录历史，不重复改持仓/资金。
-- **保护价持久化**：`LiveConfig.StatePath` 保存本地持仓簿与每笔止损/止盈
-  （原子写 JSON）；重启后在首次柜台持仓快照到达时按实际持仓数量恢复，持仓已
-  被平掉则丢弃旧保护价，不会套到新仓位上。
+- **保护价与策略状态持久化**：`LiveConfig.StatePath` 保存本地持仓簿、每笔
+  止损/止盈与实现 `StatefulStrategy` 的策略内部状态（原子写 JSON）；策略状态在
+  `Init` 之后立即恢复，持仓数据在首次柜台持仓快照到达时按实际持仓数量恢复，
+  持仓已被平掉则丢弃旧保护价，不会套到新仓位上。策略状态恢复失败会拒绝启动，
+  避免带着不一致状态交易。
 - **行情与 bar**：`QuoteFeed` 推来的 tick 按 `Spec.Mult` 已是每手名义价；
   `liveBarAgg` 用与 `AggregateTicks` 相同的口径逐 tick 合成 bar（成交量增量
   才参与 OHLC、交易日/负增量重置、首条基准、整周期无成交不产 bar）。
@@ -512,6 +514,10 @@ bt -dump-spec > specs/specs.json             # 导出内置表作为模板
 | `TestLiveWaitsForInitialSyncBeforeTrading` | 初始持仓/资金对账完成前不启动行情与策略、不绕过持仓风控 |
 | `TestLiveSyncTimeoutFailsStart` | 初始对账超时拒绝启动且不启动行情 |
 | `TestLiveRestoresStopsAfterRestart` | 重启后恢复保护价/持仓笔，持仓已平则丢弃旧保护价 |
+| `TestLiveRestoresStrategyStateAfterRestart` | 实现 StatefulStrategy 的策略内部状态随重启恢复 |
+| `TestLiveIgnoresStrategyStateForOtherStrategy` | 状态文件中的策略状态只恢复给同名策略 |
+| `TestLiveRejectsUnrestorableStrategyState` | 策略状态恢复失败时拒绝启动 |
+| `TestLiveKeepsOldStateWhenStrategySaveFails` | 策略状态序列化失败时保留旧状态文件 |
 | `TestLiveHistoricalFillsReplayDoesNotChangePosition` | 历史成交回放只补录历史不改持仓 |
 | `TestLiveWaitsForInitialStateOnNonSyncBroker` | 未实现 SyncBroker 的自定义柜台也须等持仓/资金事件后才启动行情 |
 | `TestLiveStartRetryAfterSyncTimeout` | 对账超时后可重试且不关闭柜台连接 |

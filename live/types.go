@@ -358,9 +358,9 @@ type LiveConfig struct {
 	ReadOnly bool
 	Verbose  bool
 	Tag      string
-	// StatePath 本地状态持久化文件（当前持仓簿与保护性止损/止盈）。
-	// 为空表示不持久化，重启后无法恢复已有持仓的止损/止盈；
-	// live/runner 默认写入 moon-live-state.json。
+	// StatePath 本地状态持久化文件（当前持仓簿、保护性止损/止盈，以及实现
+	// StatefulStrategy 的策略内部状态）。为空表示不持久化，重启后无法恢复
+	// 已有持仓的止损/止盈与策略状态；live/runner 默认写入 moon-live-state.json。
 	StatePath string
 	// SyncTimeout 启动时等待 SyncBroker 初始持仓/资金对账的超时，默认 30s。
 	SyncTimeout time.Duration

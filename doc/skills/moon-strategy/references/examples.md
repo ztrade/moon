@@ -338,5 +338,6 @@ eng, err := live.NewLive(strat, live.LiveConfig{
 ```
 
 实盘差异：`OnBar` 下单直接发真实委托（对手价限价）；止损/止盈由引擎本地盯 tick
-触发并追价；持仓/资金以柜台回报为准；重启恢复保护价需要 `StatePath`；合约换月
-需人工换配置/重启。不要同时在 supermoon 和 moon 各起一套 CTP 交易链路。
+触发并追价；持仓/资金以柜台回报为准；重启恢复保护价与策略状态需要 `StatePath`
+（策略内部状态还需实现 `StatefulStrategy`）；合约换月需人工换配置/重启。不要同时
+在 supermoon 和 moon 各起一套 CTP 交易链路。

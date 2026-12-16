@@ -44,6 +44,19 @@ type Feed struct {
 	loginCh    chan error
 }
 
+func (f *Feed) lookupSymbol(symbol string) (Symbol, bool) {
+	symbol = strings.TrimSpace(symbol)
+	if s, ok := f.byID[ctpSymbolKey(symbol)]; ok {
+		return s, true
+	}
+	for k, s := range f.byID {
+		if strings.EqualFold(k, symbol) {
+			return s, true
+		}
+	}
+	return Symbol{}, false
+}
+
 // NewFeed 创建 CTP 行情源。价格在推送前按合约乘数转换为每手名义价。
 func NewFeed(cfg Config, symbols []Symbol) *Feed {
 	f := &Feed{
@@ -57,7 +70,7 @@ func NewFeed(cfg Config, symbols []Symbol) *Feed {
 		subs:       make([]string, 0, len(cfg.Symbols)+len(symbols)),
 	}
 	for _, s := range symbols {
-		f.byID[s.ID] = s
+		f.byID[ctpSymbolKey(s.ID)] = s
 	}
 	if len(cfg.Symbols) > 0 {
 		for _, s := range cfg.Symbols {
@@ -464,11 +477,15 @@ func (s *mdSpi) OnRtnDepthMarketData(d *zctp.CThostFtdcDepthMarketDataField) {
 	if d == nil {
 		return
 	}
-	symbol := strings.TrimSpace(d.InstrumentID)
-	if symbol == "" {
+	rawSymbol := strings.TrimSpace(d.InstrumentID)
+	if rawSymbol == "" {
 		return
 	}
-	meta := s.f.byID[symbol]
+	meta, ok := s.f.lookupSymbol(rawSymbol)
+	symbol := rawSymbol
+	if ok && strings.TrimSpace(meta.ID) != "" {
+		symbol = strings.TrimSpace(meta.ID)
+	}
 	mult := 1.0
 	if meta.Multiplier > 0 {
 		mult = meta.Multiplier

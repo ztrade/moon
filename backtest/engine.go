@@ -455,6 +455,18 @@ func (e *engine) fillOrder(k int, t Tick, o *order) fillResult {
 	}
 
 	if o.kind == ordClose {
+		if o.qty > 0 {
+			dir := int(o.dir)
+			if dir != 1 && dir != -1 {
+				return fillDrop
+			}
+			n := math.Floor(math.Min(o.qty, e.book.lots(dir)) + 1e-9)
+			if n < 1 {
+				return fillDrop
+			}
+			e.closeLots(k, t, dir, n, ExitSignal)
+			return fillDone
+		}
 		// 平仓：多空两边各按 frac 平一份（通常只有一边有仓）。
 		// 成交价按各自方向的对手价，所以不走 fillPrice 的单一路径。
 		done := false

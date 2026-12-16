@@ -172,9 +172,11 @@ eng, err := moon.NewLive(strat, moon.LiveConfig{
   上期所/能源中心按今昨仓自动拆平今/平昨。
 - 持仓/资金以 `Broker` 回报为准；本地按成交维护持仓簿、手续费与回合 `Trade`，
   风控支持日内亏损/单笔亏损/最大持仓/单笔手数/偏离价/只减仓/止损冷却/单日止损停跑。
-- 配置 `StatePath` 后，本地持仓簿与保护性止损/止盈原子写入 JSON，重启时在首次
-  柜台持仓快照到达后恢复；若停机期间持仓已平掉，旧保护价会被丢弃。未配置时启动日志
-  会告警。`live/runner` 默认写入 `moon-live-state.json`（`state_file`）。
+- 配置 `StatePath` 后，本地持仓簿、保护性止损/止盈与策略内部状态原子写入 JSON；
+  重启时策略状态在 `Init` 后立即恢复，持仓数据在首次柜台持仓快照到达后恢复；
+  若停机期间持仓已平掉，旧保护价会被丢弃。策略要实现可恢复需额外实现
+  `moon.StatefulStrategy`（`SaveState` / `LoadState`，状态须为合法 JSON）。
+  未配置时启动日志会告警。`live/runner` 默认写入 `moon-live-state.json`（`state_file`）。
 - 柜台查询回来的当日历史成交（`EventFills`）只补录成交/委托历史，不会作为新成交
   重复改持仓/资金；实时成交走 `EventFill`。
 - 行情源可提供 `FeedEvents()`（`moon.FeedEventSource`，CTP 已实现）：异步订阅被拒
@@ -219,7 +221,7 @@ cp moon-live.example.json moon-live.json
 
 `live/runner` 可选配置 `history_url` 指向 CTP K 线服务（与 supermoon 相同，
 返回的原始报价会按合约乘数换算为每手名义价）用于启动预热；`state_file` 默认
-`moon-live-state.json` 用于重启恢复保护价，`sync_timeout_seconds` 默认 30 秒。
+`moon-live-state.json` 用于重启恢复保护价与策略状态，`sync_timeout_seconds` 默认 30 秒。
 `live/ctp` 需要 cgo/g++ 与 CTP Linux64 动态库（由 `github.com/ztrade/ctp` 自带，
 与 supermoon 相同）：
 

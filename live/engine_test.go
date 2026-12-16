@@ -2,6 +2,7 @@ package live
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -107,6 +108,38 @@ func (s *liveTestStrat) OnBar(c Context) {
 	if s.onBar != nil {
 		s.onBar(c)
 	}
+}
+
+type liveStatefulStrat struct {
+	name    string
+	counter int
+	loaded  bool
+	saveErr error
+}
+
+type liveStatefulState struct {
+	Counter int `json:"counter"`
+}
+
+func (s *liveStatefulStrat) Name() string          { return s.name }
+func (s *liveStatefulStrat) ParamSpec() []ParamDef { return nil }
+func (s *liveStatefulStrat) Init(p Params) error   { return nil }
+func (s *liveStatefulStrat) OnTick(c Context)      { s.counter++ }
+func (s *liveStatefulStrat) OnBar(c Context)       { s.counter += 10 }
+func (s *liveStatefulStrat) SaveState() ([]byte, error) {
+	if s.saveErr != nil {
+		return nil, s.saveErr
+	}
+	return json.Marshal(liveStatefulState{Counter: s.counter})
+}
+func (s *liveStatefulStrat) LoadState(data []byte) error {
+	var st liveStatefulState
+	if err := json.Unmarshal(data, &st); err != nil {
+		return err
+	}
+	s.counter = st.Counter
+	s.loaded = true
+	return nil
 }
 
 func liveTestSpec(exchange string) Spec {
@@ -914,6 +947,119 @@ func TestLiveRestoresStopsAfterRestart(t *testing.T) {
 	}
 	if strings.Contains(string(b), `"ap"`) {
 		t.Fatalf("stale state not cleared after flat position: %s", string(b))
+	}
+}
+
+func TestLiveRestoresStrategyStateAfterRestart(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+
+	strat1 := &liveStatefulStrat{name: "stateful"}
+	eng1, _ := newLiveTestEngine(t, strat1, func(cfg *LiveConfig) {
+		cfg.StatePath = statePath
+	})
+	eng1.handleTick(liveTestTick(100, 99, 101, 100, liveTs(10, 0, 1)))
+	if strat1.counter != 1 {
+		t.Fatalf("counter after tick = %d", strat1.counter)
+	}
+	eng1.Stop()
+
+	b, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatalf("state file not written: %v", err)
+	}
+	if !strings.Contains(string(b), `"strategy": "stateful"`) ||
+		!strings.Contains(string(b), `"counter": 1`) {
+		t.Fatalf("strategy state missing from file: %s", string(b))
+	}
+
+	// 进程重启：新策略实例应在 NewLive 内通过 LoadState 恢复上次的内部状态。
+	strat2 := &liveStatefulStrat{name: "stateful"}
+	eng2, _ := newLiveTestEngine(t, strat2, func(cfg *LiveConfig) {
+		cfg.StatePath = statePath
+	})
+	if !strat2.loaded {
+		t.Fatal("strategy state not loaded")
+	}
+	if strat2.counter != 1 {
+		t.Fatalf("restored counter = %d, want 1", strat2.counter)
+	}
+	eng2.handleTick(liveTestTick(100, 99, 101, 100, liveTs(10, 0, 2)))
+	if strat2.counter != 2 {
+		t.Fatalf("counter after restore+tick = %d, want 2", strat2.counter)
+	}
+}
+
+func TestLiveIgnoresStrategyStateForOtherStrategy(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+
+	strat1 := &liveStatefulStrat{name: "alpha"}
+	eng1, _ := newLiveTestEngine(t, strat1, func(cfg *LiveConfig) {
+		cfg.StatePath = statePath
+	})
+	eng1.handleTick(liveTestTick(100, 99, 101, 100, liveTs(10, 0, 1)))
+	eng1.Stop()
+
+	// 换策略名后不能把旧策略的状态灌进新策略。
+	strat2 := &liveStatefulStrat{name: "beta"}
+	_, _ = newLiveTestEngine(t, strat2, func(cfg *LiveConfig) {
+		cfg.StatePath = statePath
+	})
+	if strat2.loaded || strat2.counter != 0 {
+		t.Fatalf("other strategy state applied: loaded=%v counter=%d", strat2.loaded, strat2.counter)
+	}
+}
+
+func TestLiveRejectsUnrestorableStrategyState(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	raw := `{"version":2,"strategy":"stateful","strategy_state":{"counter":"bad"}}`
+	if err := os.WriteFile(statePath, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := NewLive(&liveStatefulStrat{name: "stateful"}, LiveConfig{
+		Symbols: []LiveSymbol{{
+			Key: "ap", Symbol: "AP2701", Exchange: "CZCE", TickSize: 1,
+			Spec: liveTestSpec("CZCE"),
+		}},
+		Feed: &liveFakeFeed{}, Broker: newLiveFakeBroker(),
+		BarSeconds: 60, InitEquity: 100000, RiskMoney: 1000,
+		MaxLots: 2, MarginCapPct: 40,
+		StatePath: statePath,
+	})
+	if err == nil || !strings.Contains(err.Error(), "恢复策略状态失败") {
+		t.Fatalf("NewLive err = %v, want strategy restore error", err)
+	}
+}
+
+func TestLiveKeepsOldStateWhenStrategySaveFails(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+
+	strat1 := &liveStatefulStrat{name: "stateful"}
+	eng1, _ := newLiveTestEngine(t, strat1, func(cfg *LiveConfig) {
+		cfg.StatePath = statePath
+	})
+	eng1.handleTick(liveTestTick(100, 99, 101, 100, liveTs(10, 0, 1)))
+	eng1.Stop()
+	before, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	strat2 := &liveStatefulStrat{name: "stateful", saveErr: fmt.Errorf("boom")}
+	eng2, _ := newLiveTestEngine(t, strat2, func(cfg *LiveConfig) {
+		cfg.StatePath = statePath
+	})
+	eng2.handleTick(liveTestTick(100, 99, 101, 100, liveTs(10, 0, 2)))
+	eng2.Stop()
+	after, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(before) != string(after) {
+		t.Fatalf("state file overwritten after SaveState error:\nbefore=%s\nafter=%s", before, after)
 	}
 }
 
@@ -1839,5 +1985,73 @@ func TestLiveAddSymbolsReplaysPositionsAndRestoresState(t *testing.T) {
 	if len(snap.Positions) != 1 || snap.Positions[0].Symbol != "AP705" ||
 		snap.Positions[0].LongQty != 2 || snap.Positions[0].StopPrice != 9000 {
 		t.Fatalf("restored late positions = %+v", snap.Positions)
+	}
+}
+
+func TestLivePositionLimitCountsPendingOpenOrders(t *testing.T) {
+	var sent bool
+	strat := &liveTestStrat{
+		name: "test",
+		onTick: func(c Context) {
+			if sent {
+				return
+			}
+			sent = true
+			for i := 0; i < 3; i++ {
+				_, _ = c.Enter(1, 95, 0)
+			}
+		},
+	}
+	eng, broker := newLiveTestEngine(t, strat, func(cfg *LiveConfig) {
+		cfg.MaxLots = 1
+		cfg.Risk.MaxPosition = 2
+	})
+	eng.handleTick(liveTestTick(100, 99, 101, 100, liveTs(10, 0, 1)))
+	reqs := broker.requests()
+	if len(reqs) != 2 {
+		t.Fatalf("pending open orders exceeded position limit: requests=%+v", reqs)
+	}
+	for _, r := range reqs {
+		if r.Offset != OffsetOpen || r.Qty != 1 {
+			t.Fatalf("unexpected request = %+v", r)
+		}
+	}
+	found := false
+	for _, l := range eng.Snapshot().Logs {
+		if strings.Contains(l.Message, "超过最大持仓") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected position limit rejection log, logs=%+v", eng.Snapshot().Logs)
+	}
+}
+
+func TestLiveExitQtyClosesOnlyRequestedSide(t *testing.T) {
+	var sent bool
+	strat := &liveTestStrat{
+		name: "test",
+		onTick: func(c Context) {
+			if sent {
+				return
+			}
+			sent = true
+			if _, err := c.ExitQty(1, 1); err != nil {
+				t.Fatalf("ExitQty: %v", err)
+			}
+		},
+	}
+	eng, broker := newLiveTestEngine(t, strat, nil)
+	eng.handleBrokerEvent(BrokerEvent{Type: EventPositions, Positions: []BrokerPosition{{
+		Symbol: "AP2701", LongQty: 5, ShortQty: 4,
+		LongToday: 5, ShortToday: 4, LongAvg: 100, ShortAvg: 101, Multiplier: 10,
+	}}})
+	eng.handleTick(liveTestTick(100, 99, 101, 100, liveTs(10, 0, 1)))
+	reqs := broker.requests()
+	if len(reqs) != 1 {
+		t.Fatalf("hedged close requests = %+v", reqs)
+	}
+	if reqs[0].Side != Sell || reqs[0].Offset != OffsetClose || reqs[0].Qty != 1 {
+		t.Fatalf("hedged close request = %+v, want sell close 1 lot only", reqs[0])
 	}
 }

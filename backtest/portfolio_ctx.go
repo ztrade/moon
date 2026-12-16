@@ -141,6 +141,16 @@ func (c *portfolioCtx) ExitAll() (int64, error) {
 	return c.submit(c.sym, &order{kind: ordClose, typ: ordMarket, frac: 1})
 }
 
+func (c *portfolioCtx) ExitQty(dir int, qty int) (int64, error) {
+	if dir != 1 && dir != -1 {
+		return 0, fmt.Errorf("moon: bad dir %d", dir)
+	}
+	if qty <= 0 {
+		return 0, fmt.Errorf("moon: qty must be > 0")
+	}
+	return c.submit(c.sym, &order{kind: ordClose, dir: Dir(dir), typ: ordMarket, qty: float64(qty)})
+}
+
 func (c *portfolioCtx) cancel(s *pSym, id int64) bool {
 	for i, o := range s.pend {
 		if o.id == id {
