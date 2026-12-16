@@ -1725,3 +1725,119 @@ func TestLiveSubscriptionIssueTimeoutRespectsTradingSessions(t *testing.T) {
 		t.Fatalf("subscription issue after open should trigger risk: risk=%+v issues=%+v", snap.Risk, snap.FeedIssues)
 	}
 }
+
+func TestLiveAddSymbolsLateContract(t *testing.T) {
+	var syms []string
+	var saw string
+	strat := &liveTestStrat{
+		name: "test",
+		onTick: func(c Context) {
+			saw = c.Symbol()
+			syms = c.Symbols()
+			if saw == "ap705" {
+				c.Log("late tick")
+			}
+		},
+	}
+	mf := &liveMonitorFeed{liveFakeFeed: &liveFakeFeed{}, events: make(chan FeedEvent, 4)}
+	eng, broker := newLiveTestEngine(t, strat, func(cfg *LiveConfig) {
+		cfg.Feed = mf
+	})
+	if err := eng.PlaceManualOrder("ap705", Buy, OffsetOpen, 10010, 1, "manual"); err == nil ||
+		!strings.Contains(err.Error(), "未知合约") {
+		t.Fatalf("late contract before add err = %v", err)
+	}
+	ls := LiveSymbol{
+		Key: "ap705", Symbol: "AP705", Contract: "AP705", Exchange: "CZCE",
+		Spec: liveTestSpec("CZCE"), TickSize: 10,
+		InitialBars: []Bar{{
+			Start: int64(liveTs(9, 55, 0)), TradingDay: 20261215,
+			Open: 10000, High: 10010, Low: 9990, Close: 10000, Volume: 1,
+		}},
+	}
+	if err := eng.AddSymbols([]LiveSymbol{ls}); err != nil {
+		t.Fatalf("AddSymbols: %v", err)
+	}
+	if err := eng.AddSymbols([]LiveSymbol{ls}); err != nil {
+		t.Fatalf("idempotent AddSymbols: %v", err)
+	}
+	if sym := eng.lookupSymbolLocked("ap705"); sym == nil || sym.contract != "AP705" {
+		t.Fatalf("added symbol missing: %+v", sym)
+	}
+	if calls := mf.calls(); len(calls) == 0 || len(calls[len(calls)-1]) != 1 || calls[len(calls)-1][0] != "AP705" {
+		t.Fatalf("dynamic subscribe calls = %+v", calls)
+	}
+	eng.handleTick(Tick{
+		Symbol: "AP705", Ts: liveTs(10, 0, 1), Last: 10000, Volume: 100,
+		TradingDay: "20261215",
+		Bids:       [5]Level{{Px: 9990, Vol: 10}},
+		Asks:       [5]Level{{Px: 10010, Vol: 10}},
+	})
+	if saw != "ap705" {
+		t.Fatalf("strategy symbol = %q, symbols = %v", saw, syms)
+	}
+	if len(syms) != 2 || syms[0] != "ap" || syms[1] != "ap705" {
+		t.Fatalf("ctx.Symbols = %v", syms)
+	}
+	if err := eng.PlaceManualOrder("ap705", Buy, OffsetOpen, 10010, 1, "manual"); err != nil {
+		t.Fatalf("manual order on late contract: %v", err)
+	}
+	reqs := broker.requests()
+	if len(reqs) != 1 || reqs[0].Symbol != "AP705" || reqs[0].Price != 10010 {
+		t.Fatalf("late order requests = %+v", reqs)
+	}
+	snap := eng.Snapshot()
+	foundQuote := false
+	for _, q := range snap.Quotes {
+		if q.Key == "ap705" && q.Symbol == "AP705" && q.HasTick {
+			foundQuote = true
+		}
+	}
+	if !foundQuote {
+		t.Fatalf("snapshot quotes = %+v", snap.Quotes)
+	}
+
+	// A bad entry must reject the whole batch and leave no partial registration.
+	bad := LiveSymbol{Key: "bad999", Symbol: "BAD999", Spec: Spec{Code: "bad"}}
+	if err := eng.AddSymbols([]LiveSymbol{{
+		Key: "ap707", Symbol: "AP707", Exchange: "CZCE", Spec: liveTestSpec("CZCE"),
+	}, bad}); err == nil {
+		t.Fatal("invalid batch should fail")
+	}
+	if eng.lookupSymbolLocked("ap707") != nil {
+		t.Fatal("partial symbol registered after invalid batch")
+	}
+	if err := eng.AddSymbols([]LiveSymbol{{
+		Key: "ap705", Symbol: "AP707", Exchange: "CZCE", Spec: liveTestSpec("CZCE"),
+	}}); err == nil || !strings.Contains(err.Error(), "duplicated") {
+		t.Fatalf("duplicate key err = %v", err)
+	}
+}
+
+func TestLiveAddSymbolsReplaysPositionsAndRestoresState(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	if err := os.WriteFile(statePath, []byte(`{"version":1,"symbols":{"ap705":{"levels":{"stop":9000}}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	eng, _ := newLiveTestEngine(t, &liveTestStrat{name: "test"}, func(cfg *LiveConfig) {
+		cfg.StatePath = statePath
+	})
+	eng.handleBrokerEvent(BrokerEvent{Type: EventPositions, Positions: []BrokerPosition{{
+		Symbol: "AP705", LongQty: 2, LongToday: 2, LongAvg: 10000, Multiplier: 10,
+	}}})
+	if snap := eng.Snapshot(); len(snap.Positions) != 0 {
+		t.Fatalf("unknown position should be ignored before registration: %+v", snap.Positions)
+	}
+	if err := eng.AddSymbols([]LiveSymbol{{
+		Key: "ap705", Symbol: "AP705", Contract: "AP705", Exchange: "CZCE",
+		Spec: liveTestSpec("CZCE"), TickSize: 10,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	snap := eng.Snapshot()
+	if len(snap.Positions) != 1 || snap.Positions[0].Symbol != "AP705" ||
+		snap.Positions[0].LongQty != 2 || snap.Positions[0].StopPrice != 9000 {
+		t.Fatalf("restored late positions = %+v", snap.Positions)
+	}
+}

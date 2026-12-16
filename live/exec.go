@@ -910,6 +910,7 @@ func (e *LiveEngine) applyInstrumentsLocked(list []Instrument) {
 
 func (e *LiveEngine) applyPositionsLocked(list []BrokerPosition) {
 	e.seenPositions = true
+	e.lastPositions = append([]BrokerPosition(nil), list...)
 	next := make(map[string]BrokerPosition, len(e.codes))
 	for _, code := range e.codes {
 		sym := e.symbols[code]

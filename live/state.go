@@ -59,8 +59,8 @@ func (e *LiveEngine) loadStateLocked() {
 	}
 	e.restored = make(map[string]livePersistedSymbol, len(st.Symbols))
 	for key, ps := range st.Symbols {
-		sym := e.symbols[key]
-		if sym == nil {
+		key = strings.ToLower(strings.TrimSpace(key))
+		if key == "" {
 			continue
 		}
 		e.restored[key] = ps
@@ -160,7 +160,15 @@ func (e *LiveEngine) saveStateLocked() {
 	}
 	st := livePersistedState{
 		Version: liveStateVersion,
-		Symbols: make(map[string]livePersistedSymbol, len(e.codes)),
+		Symbols: make(map[string]livePersistedSymbol, len(e.codes)+len(e.restored)),
+	}
+	for key, ps := range e.restored {
+		if _, known := e.symbols[key]; known {
+			continue
+		}
+		if ps.Levels.Stop > 0 || ps.Levels.Take > 0 || len(ps.Lots) > 0 {
+			st.Symbols[key] = ps
+		}
 	}
 	for _, code := range e.codes {
 		sym := e.symbols[code]

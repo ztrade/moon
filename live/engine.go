@@ -155,6 +155,7 @@ type LiveEngine struct {
 	feedOutage *FeedIssue
 
 	appliedFills     map[string]bool
+	lastPositions    []BrokerPosition
 	seenPositions    bool
 	seenAccount      bool
 	ready            bool
@@ -248,61 +249,13 @@ func NewLive(s Strategy, cfg LiveConfig) (*LiveEngine, error) {
 	}
 
 	for i, ls := range cfg.Symbols {
-		ls.Key = strings.TrimSpace(ls.Key)
-		ls.Symbol = strings.TrimSpace(ls.Symbol)
-		if ls.Symbol == "" {
-			return nil, fmt.Errorf("moon: live symbol %d: Symbol required", i)
+		sym, err := e.buildLiveSymbol(ls, fmt.Sprintf("live symbol %d", i))
+		if err != nil {
+			return nil, err
 		}
-		if ls.Spec.Code == "" {
-			if sp, ok := LookupSpec(productCode(ls.Symbol)); ok {
-				ls.Spec = sp
-			}
-		}
-		ls.Spec.Code = strings.ToLower(strings.TrimSpace(ls.Spec.Code))
-		if ls.Spec.Code == "" {
-			return nil, fmt.Errorf("moon: live symbol %s: Spec.Code required", ls.Symbol)
-		}
-		if err := ls.Spec.Validate(); err != nil {
-			return nil, fmt.Errorf("moon: %s: %w", ls.Symbol, err)
-		}
-		if ls.Key == "" {
-			ls.Key = ls.Spec.Code
-		}
-		key := strings.ToLower(strings.TrimSpace(ls.Key))
-		if key == "" {
-			return nil, fmt.Errorf("moon: live symbol %s: Key required", ls.Symbol)
-		}
+		key := sym.key
 		if _, dup := e.symbols[key]; dup {
 			return nil, fmt.Errorf("moon: live symbol key %q duplicated", key)
-		}
-		contract := strings.TrimSpace(ls.Contract)
-		if contract == "" {
-			contract = ls.Symbol
-		}
-		if ls.Exchange == "" {
-			ls.Exchange = ls.Spec.Exchange
-		}
-		eff := ls.Spec.Effective(contract)
-		if err := eff.Validate(); err != nil {
-			return nil, fmt.Errorf("moon: %s: %w", ls.Symbol, err)
-		}
-		ls.Key = key
-		ls.Contract = contract
-		tickSize := ls.TickSize
-		if tickSize < 0 {
-			tickSize = 0
-		}
-		sym := &liveSymbol{
-			cfg:      ls,
-			key:      key,
-			contract: ls.Symbol,
-			exchange: ls.Exchange,
-			spec:     eff,
-			tickSize: tickSize,
-			agg:      newLiveBarAgg(cfg.BarSeconds),
-		}
-		if len(ls.InitialBars) > 0 {
-			sym.bars = normalizeLiveBars(ls.InitialBars, cfg.HistoryLimit)
 		}
 		up := strings.ToUpper(ls.Symbol)
 		if prev := e.byContract[up]; prev != nil {
@@ -319,6 +272,133 @@ func NewLive(s Strategy, cfg LiveConfig) (*LiveEngine, error) {
 		e.logLocked("warn", "未配置 StatePath：重启后无法恢复已有持仓的本地止损/止盈")
 	}
 	return e, nil
+}
+
+func (e *LiveEngine) buildLiveSymbol(ls LiveSymbol, label string) (*liveSymbol, error) {
+	ls.Key = strings.TrimSpace(ls.Key)
+	ls.Symbol = strings.TrimSpace(ls.Symbol)
+	if ls.Symbol == "" {
+		return nil, fmt.Errorf("moon: %s: Symbol required", label)
+	}
+	if ls.Spec.Code == "" {
+		if sp, ok := LookupSpec(productCode(ls.Symbol)); ok {
+			ls.Spec = sp
+		}
+	}
+	ls.Spec.Code = strings.ToLower(strings.TrimSpace(ls.Spec.Code))
+	if ls.Spec.Code == "" {
+		return nil, fmt.Errorf("moon: live symbol %s: Spec.Code required", ls.Symbol)
+	}
+	if err := ls.Spec.Validate(); err != nil {
+		return nil, fmt.Errorf("moon: %s: %w", ls.Symbol, err)
+	}
+	if ls.Key == "" {
+		ls.Key = ls.Spec.Code
+	}
+	key := strings.ToLower(strings.TrimSpace(ls.Key))
+	if key == "" {
+		return nil, fmt.Errorf("moon: live symbol %s: Key required", ls.Symbol)
+	}
+	contract := strings.TrimSpace(ls.Contract)
+	if contract == "" {
+		contract = ls.Symbol
+	}
+	if ls.Exchange == "" {
+		ls.Exchange = ls.Spec.Exchange
+	}
+	eff := ls.Spec.Effective(contract)
+	if err := eff.Validate(); err != nil {
+		return nil, fmt.Errorf("moon: %s: %w", ls.Symbol, err)
+	}
+	ls.Key = key
+	ls.Contract = contract
+	tickSize := ls.TickSize
+	if tickSize < 0 {
+		tickSize = 0
+	}
+	sym := &liveSymbol{
+		cfg:      ls,
+		key:      key,
+		contract: ls.Symbol,
+		exchange: ls.Exchange,
+		spec:     eff,
+		tickSize: tickSize,
+		agg:      newLiveBarAgg(e.cfg.BarSeconds),
+	}
+	if len(ls.InitialBars) > 0 {
+		sym.bars = normalizeLiveBars(ls.InitialBars, e.cfg.HistoryLimit)
+	}
+	return sym, nil
+}
+
+// AddSymbols 动态注册运行期新增的合约（例如 CTP 目录晚到的合约）。
+// 可重复调用；已存在的同一合约会幂等跳过，整批校验失败不会修改引擎状态。
+func (e *LiveEngine) AddSymbols(symbols []LiveSymbol) error {
+	if len(symbols) == 0 {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	pending := make([]*liveSymbol, 0, len(symbols))
+	batchKeys := make(map[string]string, len(symbols))
+	batchContracts := make(map[string]bool, len(symbols))
+	for _, ls := range symbols {
+		sym, err := e.buildLiveSymbol(ls, fmt.Sprintf("live symbol %s", strings.TrimSpace(ls.Symbol)))
+		if err != nil {
+			return err
+		}
+		up := strings.ToUpper(sym.contract)
+		if prev := e.byContract[up]; prev != nil {
+			continue
+		}
+		if batchContracts[up] {
+			continue
+		}
+		if prev := e.symbols[sym.key]; prev != nil {
+			return fmt.Errorf("moon: live symbol key %q duplicated", sym.key)
+		}
+		if _, dup := batchKeys[sym.key]; dup {
+			return fmt.Errorf("moon: live symbol key %q duplicated", sym.key)
+		}
+		batchKeys[sym.key] = up
+		batchContracts[up] = true
+		pending = append(pending, sym)
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	now := time.Now()
+	contracts := make([]string, 0, len(pending))
+	for _, sym := range pending {
+		up := strings.ToUpper(sym.contract)
+		e.symbols[sym.key] = sym
+		e.byContract[up] = sym
+		e.codes = append(e.codes, sym.key)
+		if e.ready {
+			sym.lastTickAt = now
+		}
+		contracts = append(contracts, sym.contract)
+	}
+	sort.Strings(e.codes)
+	for _, sym := range pending {
+		e.logLocked("info", "新增合约：%s (%s)", sym.key, sym.contract)
+	}
+	if e.seenPositions && len(e.lastPositions) > 0 {
+		e.applyPositionsLocked(e.lastPositions)
+	}
+	if e.ready {
+		if sub, ok := e.cfg.Feed.(FeedSubscriber); ok {
+			if err := sub.Subscribe(contracts); err != nil {
+				e.logLocked("warn", "订阅新增合约行情失败：%v", err)
+				if _, hasEvents := e.cfg.Feed.(FeedEventSource); !hasEvents {
+					for _, sym := range pending {
+						e.recordFeedFailureLocked(sym, err.Error(), now)
+					}
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func productCode(symbol string) string {
