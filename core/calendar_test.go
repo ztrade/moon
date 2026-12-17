@@ -90,18 +90,3 @@ func TestFlatWindowNight(t *testing.T) {
 		t.Error("无夜盘品种不该有夜盘平仓窗口")
 	}
 }
-
-func TestOpenBlackout(t *testing.T) {
-	yes := []string{"2026-12-09 09:00", "2026-12-09 09:04", "2026-12-09 13:30", "2026-12-09 21:00", "2026-12-09 21:04"}
-	no := []string{"2026-12-09 09:05", "2026-12-09 09:30", "2026-12-09 13:35", "2026-12-09 21:05", "2026-12-09 14:00"}
-	for _, s := range yes {
-		if !OpenBlackout(ts(s)) {
-			t.Errorf("%s 应在禁开窗口", s)
-		}
-	}
-	for _, s := range no {
-		if OpenBlackout(ts(s)) {
-			t.Errorf("%s 不该在禁开窗口", s)
-		}
-	}
-}

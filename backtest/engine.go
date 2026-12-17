@@ -424,7 +424,7 @@ func (e *engine) execOrders(k int, t Tick) {
 		case fillWait:
 			keep = append(keep, o) // 限价单没到价：继续挂着
 		case fillDrop:
-			// 被拒（持仓冲突 / 禁开窗口 / 手数不足）：作废
+			// 被拒（持仓冲突 / 强平窗口 / 手数不足）：作废
 		}
 	}
 	e.pend = keep
@@ -445,11 +445,9 @@ func (e *engine) cancel(id int64) bool {
 func (e *engine) fillOrder(k int, t Tick, o *order) fillResult {
 	// 引擎不判断「已有持仓能不能再开」——加仓、锁仓都是策略的自由。
 	if o.kind == ordOpen {
-		if OpenBlackout(int64(t.Ts)) || (e.cfg.FlatBefore > 0 && FlatWindow(int64(t.Ts), e.spec, e.cfg.FlatBefore)) {
-			// 禁入/强平窗口拒单必须留痕：静默作废会让策略误以为单还挂着，
-			// 报告里的 Rejected 又只计保证金/手数，这里单独记警告。
+		if e.cfg.FlatBefore > 0 && FlatWindow(int64(t.Ts), e.spec, e.cfg.FlatBefore) {
 			e.warns = append(e.warns, fmt.Sprintf(
-				"order %d dropped: open blocked by blackout/flat window @%d", o.id, int64(t.Ts)))
+				"order %d dropped: open blocked by flat window @%d", o.id, int64(t.Ts)))
 			return fillDrop
 		}
 	} else if e.book.empty() {

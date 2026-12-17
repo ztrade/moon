@@ -553,9 +553,9 @@ func (pe *portfolioEngine) execOrders(s *pSym, t Tick) {
 
 func (pe *portfolioEngine) fillOrder(s *pSym, t Tick, o *order) fillResult {
 	if o.kind == ordOpen {
-		if OpenBlackout(int64(t.Ts)) || (pe.cfg.FlatBefore > 0 && FlatWindow(int64(t.Ts), s.spec, pe.cfg.FlatBefore)) {
+		if pe.cfg.FlatBefore > 0 && FlatWindow(int64(t.Ts), s.spec, pe.cfg.FlatBefore) {
 			pe.warns = append(pe.warns, fmt.Sprintf(
-				"%s: order %d dropped: open blocked by blackout/flat window @%d", s.code, o.id, int64(t.Ts)))
+				"%s: order %d dropped: open blocked by flat window @%d", s.code, o.id, int64(t.Ts)))
 			return fillDrop
 		}
 	} else if s.book.empty() {

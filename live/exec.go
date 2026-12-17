@@ -556,9 +556,6 @@ func (e *LiveEngine) submitWithPriceLocked(sym *liveSymbol, side Side, offset Of
 				return "", fmt.Errorf("策略已暂停，禁止开仓")
 			}
 			ts := int64(t.Ts)
-			if OpenBlackout(ts) {
-				return "", fmt.Errorf("开盘禁入窗口，禁止开仓")
-			}
 			if e.cfg.FlatBefore > 0 && FlatWindow(ts, sym.spec, e.cfg.FlatBefore) {
 				return "", fmt.Errorf("临近强平窗口，禁止开仓")
 			}

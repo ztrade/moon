@@ -1083,7 +1083,7 @@ func TestSpecRuleActuallyOverlappingRejected(t *testing.T) {
 // ㊵ 周五夜盘与下周日盘属**同一交易日**：平仓应算平今，而不是平昨。
 func TestFridayNightSessionIsSameTradingDay(t *testing.T) {
 	// 2026-12-11 是周五。夜盘 21:00 的 CTP TradingDay 是下周一 2026-12-14
-	friNight := ts("2026-12-11 21:06") // 避开 21:00-21:05 禁开窗口
+	friNight := ts("2026-12-11 21:06") // 夜盘开盘后时段
 	monDay := ts("2026-12-14 09:00")
 	bars := []Bar{
 		{Start: friNight, Open: 100, High: 100, Low: 100, Close: 100, TradingDay: 20261214},
@@ -1129,7 +1129,7 @@ func TestFridayNightSessionIsSameTradingDay(t *testing.T) {
 
 // ㊶ 日收益分组要用交易所交易日：周五夜盘与周一日盘属同一天。
 func TestDailyReturnsUsesTradingDay(t *testing.T) {
-	friNight := ts("2026-12-11 21:06") // 避开 21:00-21:05 禁开窗口
+	friNight := ts("2026-12-11 21:06") // 夜盘开盘后时段
 	monDay := ts("2026-12-14 09:00")
 	bars := []Bar{
 		{Start: friNight, TradingDay: 20261214},

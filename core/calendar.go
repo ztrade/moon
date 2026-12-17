@@ -35,16 +35,6 @@ func TradingDay(ts int64) int {
 	return t.Year()*10000 + int(t.Month())*100 + t.Day()
 }
 
-// inWindow 判断 ts 是否落在 [lo, hi) 的 HHMM 窗口内，支持跨零点（如 2230→2300 或 2330→0100）。
-func inWindow(ts int64, lo, hi int) bool {
-	m := toMin(hhmm(ts))
-	a, b := toMin(lo), toMin(hi)
-	if a <= b {
-		return m >= a && m < b
-	}
-	return m >= a || m < b
-}
-
 // FlatWindow 判断 ts 是否处于「时段结束前必须平仓」的窗口。
 //
 // 日盘：结束前 flatBefore 分钟起，到 DayEnd（含端点，避免收市那一根还能开仓）。
@@ -79,12 +69,6 @@ func FlatWindow(ts int64, spec Spec, flatBefore int) bool {
 		return cur >= end-flatBefore && cur <= end
 	}
 	return false
-}
-
-// OpenBlackout 判断 ts 是否处于「开盘前 5 分钟不许开新仓」的窗口：
-// 09:00–09:05 / 13:30–13:35 / 21:00–21:05。
-func OpenBlackout(ts int64) bool {
-	return inWindow(ts, 900, 905) || inWindow(ts, 1330, 1335) || inWindow(ts, 2100, 2105)
 }
 
 // TradingSessionStart 返回 ts 所在交易时段的起始 unix 秒（CST）；ok=false 表示

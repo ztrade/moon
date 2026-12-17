@@ -40,7 +40,6 @@ func TradingDay(ts int64) int             { return core.TradingDay(ts) }
 func FlatWindow(ts int64, spec Spec, flatBefore int) bool {
 	return core.FlatWindow(ts, spec, flatBefore)
 }
-func OpenBlackout(ts int64) bool { return core.OpenBlackout(ts) }
 func TradingSessionStart(ts int64, spec Spec) (int64, bool) {
 	return core.TradingSessionStart(ts, spec)
 }

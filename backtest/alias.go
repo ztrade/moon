@@ -53,7 +53,6 @@ func TradingDay(ts int64) int                         { return core.TradingDay(t
 func FlatWindow(ts int64, spec Spec, flatBefore int) bool {
 	return core.FlatWindow(ts, spec, flatBefore)
 }
-func OpenBlackout(ts int64) bool                     { return core.OpenBlackout(ts) }
 func parseTradingDay(s string) int                   { return core.ParseTradingDay(s) }
 func MaxDrawdown(init float64, eq []float64) float64 { return core.MaxDrawdown(init, eq) }
 func DailyReturns(bars []Bar, equity []float64, init float64, end DailyReturnsEnd) []float64 {

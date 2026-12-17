@@ -419,7 +419,7 @@ bt -dump-spec > specs/specs.json             # 导出内置表作为模板
 
 ### 7.3 已经补齐的实盘问题
 
-1. **交易日历与夜盘归属**：复用 `TradingDay` / `FlatWindow` / `OpenBlackout`；
+1. **交易日历与夜盘归属**：复用 `TradingDay` / `FlatWindow`；
    实盘引擎每次 tick 滚动交易日并重置止损冷却与单日止损计数。
 2. **持仓与权益对账**：`Broker` 每 3 秒查询持仓/资金（CTP 适配器），
    柜台回报权威覆盖本地缓存。
@@ -476,7 +476,6 @@ bt -dump-spec > specs/specs.json             # 导出内置表作为模板
 |---|---|
 | `TestTradingDay` | 夜盘归属、跨月、跨年 |
 | `TestFlatWindow*` | 14:30 起平、夜盘结束前平、无夜盘品种 |
-| `TestOpenBlackout` | 09:00–09:05 等禁开窗口 |
 | `TestAggregateTicks` | 合成口径五条（无成交跳过、首条基准、跨日重置、负增量、周期对齐） |
 | `TestEnterAtNextOpen` | 成交在次根开盘 |
 | `TestStopLongGapThrough` / `Short` | 跳空穿价按更差价格成交 |
