@@ -1,16 +1,17 @@
 package backtest
 
 import (
-	"encoding/base64"
-	"encoding/json"
+	"database/sql"
 	"fmt"
-	"io"
-	"net/http"
+	"net"
+	"net/url"
 	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	_ "github.com/taosdata/driver-go/v3/taosWS"
 
 	"github.com/ztrade/moon/core"
 )
@@ -23,10 +24,8 @@ import (
 // 缓存策略：一次载入一整天（约 1.8 万条），命中即复用。
 // 引擎按 bar 顺序推进，所以缓存命中率接近 100%。
 type TDFeed struct {
-	base  string
-	auth  string
+	db    *sql.DB
 	table string
-	hc    *http.Client
 	// mult 合约乘数。★ 关键口径：
 	//   ctp.market 存的是**原始报价**（元/吨、元/桶），
 	//   而本库内部统一用**每手名义价**（原始价 × mult）。
@@ -37,8 +36,8 @@ type TDFeed struct {
 	// 预取窗口：请求第 D 天时，后台并发加载 D+1..D+(prefetchDays)。
 	// 引擎按天顺序推进，所以串行调用也能吃满并发——外面看到的语义仍是
 	// 「按需返回某一天的 tick」，没有把并发暴露给引擎。
-	// 之前是单天缓存（cDay/cTs），950 天的 REST+JSON 完全串行：
-	// 单品种 3.8 年 user 171s（JSON 解析占大头），24 核只用到 1 核。
+	// 之前是单天缓存（cDay/cTs），950 天的查询完全串行：
+	// 单品种 3.8 年 user 171s，24 核只用到 1 核。
 	//
 	// 组合回测里每个品种各有一份 TDFeed，窗口内存按品种数放大；
 	// 用 SetCacheWindow 给组合回测调小预取/保留天数。
@@ -49,7 +48,7 @@ type TDFeed struct {
 }
 
 // 预取并发天数。8 天在途、每天约 4MB 解析后内存，约 35MB 峰值；
-// TDengine REST 实测单天查询 14ms，8 并发不会打满。
+// TDengine taosWS 单天查询很快，8 并发不会打满。
 const (
 	tdPrefetchDays = 8
 	tdKeepDays     = 16 // 窗口保留最近天数，防 950 天全驻留（约 70MB）
@@ -62,16 +61,42 @@ type dayLoad struct {
 	err  error
 }
 
+// tdWSDSN 把 baseURL/user/pass 拼成 taosWS 的 DSN：
+// user:pass@ws(host:port)/。
+// baseURL 可写 ws://host:port、wss://host:port 或 host:port，端口默认 6041。
+func tdWSDSN(baseURL, user, pass string) string {
+	baseURL = strings.TrimSpace(baseURL)
+	if baseURL == "" {
+		baseURL = "127.0.0.1:6041"
+	}
+	netType, addr := "ws", baseURL
+	if strings.Contains(baseURL, "://") {
+		if u, err := url.Parse(baseURL); err == nil && u.Host != "" {
+			addr = u.Host
+			switch strings.ToLower(u.Scheme) {
+			case "wss", "https":
+				netType = "wss"
+			}
+		}
+	} else if i := strings.IndexByte(addr, '/'); i >= 0 {
+		addr = addr[:i]
+	}
+	if _, _, err := net.SplitHostPort(addr); err != nil {
+		if host := strings.Trim(addr, "[]"); host != "" {
+			addr = net.JoinHostPort(host, "6041")
+		}
+	}
+	return fmt.Sprintf("%s:%s@%s(%s)/",
+		url.QueryEscape(user), url.QueryEscape(pass), netType, addr)
+}
+
 // NewTDFeed 构造一个 TDengine tick 源。symbol 为小写品种码（如 "ap"）。
-// NewTDFeed 连上 TDengine 并解析品种对应的主连子表。
+// NewTDFeed 通过 taosWS 连上 TDengine 并解析品种对应的主连子表。
 //
 // 本函数不做任何数据清洗：读到的 tick 什么样就什么样。
 // 数据质量（缺口、补数、异常快照）属于采集入库侧的职责，
 // 框架在这里再做一遍过滤只会把数据问题藏进回测逻辑里。
 func NewTDFeed(baseURL, user, pass, symbol string, mult float64) (*TDFeed, error) {
-	if baseURL == "" {
-		baseURL = "http://127.0.0.1:6041/rest/sql"
-	}
 	if user == "" {
 		user = "root"
 	}
@@ -81,10 +106,12 @@ func NewTDFeed(baseURL, user, pass, symbol string, mult float64) (*TDFeed, error
 	if mult <= 0 {
 		mult = 1
 	}
+	db, err := sql.Open("taosWS", tdWSDSN(baseURL, user, pass))
+	if err != nil {
+		return nil, err
+	}
 	f := &TDFeed{
-		base:         baseURL,
-		auth:         "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass)),
-		hc:           &http.Client{Timeout: 120 * time.Second},
+		db:           db,
 		mult:         mult,
 		win:          map[int64]*dayLoad{},
 		prefetchDays: tdPrefetchDays,
@@ -92,10 +119,19 @@ func NewTDFeed(baseURL, user, pass, symbol string, mult float64) (*TDFeed, error
 	}
 	tbl, err := f.resolve(strings.ToLower(symbol))
 	if err != nil {
+		db.Close()
 		return nil, err
 	}
 	f.table = tbl
 	return f, nil
+}
+
+// Close 关闭底层 taosWS 连接池。
+func (f *TDFeed) Close() error {
+	if f == nil || f.db == nil {
+		return nil
+	}
+	return f.db.Close()
 }
 
 // Table 返回解析到的主连子表名（便于核对）。
@@ -134,19 +170,23 @@ func (f *TDFeed) Reset() {
 
 // resolve 在 information_schema 里找出该品种的主连子表。
 func (f *TDFeed) resolve(symbol string) (string, error) {
-	rows, err := f.query("select table_name from information_schema.ins_tables where db_name='ctp'")
+	rows, err := f.db.Query("select table_name from information_schema.ins_tables where db_name='ctp'")
 	if err != nil {
 		return "", err
 	}
+	defer rows.Close()
 	re := regexp.MustCompile(`^t_` + regexp.QuoteMeta(symbol) + `_+[0-9a-f]{16}$`)
-	for _, r := range rows {
-		if len(r) == 0 {
-			continue
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return "", err
 		}
-		s, _ := r[0].(string)
-		if re.MatchString(s) {
-			return s, nil
+		if re.MatchString(name) {
+			return name, nil
 		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
 	}
 	return "", fmt.Errorf("TDengine 里找不到 %s 的主连 tick 表（t_%s_*_<hash>）", symbol, symbol)
 }
@@ -243,39 +283,58 @@ func (f *TDFeed) evictLocked(day int64) {
 func (f *TDFeed) loadDayDirect(day int64) ([]Tick, error) {
 	// 取 5 档价 + 量：成交必须按对手方挂单量逐档吃，只取一档价会低估成本
 	// （实测 AP 一档量中位仅 11 手、p10 仅 2 手，而手数可达 10 手）。
-	sql := fmt.Sprintf(
+	sqlText := fmt.Sprintf(
 		"select to_unixtimestamp(ts),last_price,volume,trading_day,"+
 			"bid_price1,bid_volume1,bid_price2,bid_volume2,bid_price3,bid_volume3,bid_price4,bid_volume4,bid_price5,bid_volume5,"+
 			"ask_price1,ask_volume1,ask_price2,ask_volume2,ask_price3,ask_volume3,ask_price4,ask_volume4,ask_price5,ask_volume5 "+
 			"from ctp.%s where ts >= '%s' and ts < '%s' order by ts",
 		f.table, utcISO(day), utcISO(day+86400))
-	rows, err := f.query(sql)
+	rows, err := f.db.Query(sqlText)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]Tick, 0, len(rows))
-	for _, r := range rows {
-		if len(r) < 24 {
-			continue
+	defer rows.Close()
+
+	var (
+		tsMs          int64
+		lastPrice     float64
+		volume        int64
+		tradingDay    string
+		bidPx, bidVol [5]float64
+		askPx, askVol [5]float64
+	)
+	dest := make([]any, 0, 24)
+	dest = append(dest, &tsMs, &lastPrice, &volume, &tradingDay)
+	for i := 0; i < 5; i++ {
+		dest = append(dest, &bidPx[i], &bidVol[i])
+	}
+	for i := 0; i < 5; i++ {
+		dest = append(dest, &askPx[i], &askVol[i])
+	}
+	out := make([]Tick, 0)
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
 		}
 		// ★ to_unixtimestamp 在 TDengine 里返回的是**毫秒**（实测 1795053480000），
 		// 除以 1000 得秒；保留小数以区分同秒两笔快照。
 		t := Tick{
-			Ts:     num(r[0]) / 1000.0,
-			Last:   num(r[1]) * f.mult,
-			Volume: num(r[2]),
-		}
-		if sd, ok := r[3].(string); ok {
-			t.TradingDay = sd
+			Ts:         float64(tsMs) / 1000.0,
+			Last:       lastPrice * f.mult,
+			Volume:     float64(volume),
+			TradingDay: tradingDay,
 		}
 		for i := 0; i < 5; i++ {
-			t.Bids[i] = Level{Px: num(r[4+i*2]) * f.mult, Vol: num(r[5+i*2])}
-			t.Asks[i] = Level{Px: num(r[14+i*2]) * f.mult, Vol: num(r[15+i*2])}
+			t.Bids[i] = Level{Px: bidPx[i] * f.mult, Vol: bidVol[i]}
+			t.Asks[i] = Level{Px: askPx[i] * f.mult, Vol: askVol[i]}
 		}
 		if t.Last <= 0 {
 			continue
 		}
 		out = append(out, t)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -325,59 +384,4 @@ func (f *TDFeed) forEachDay(from, to int64, fn func(day int64, ts []Tick) error)
 		}
 	}
 	return nil
-}
-
-func num(v any) float64 {
-	switch x := v.(type) {
-	case float64:
-		return x
-	case int64:
-		return float64(x)
-	case json.Number:
-		f, _ := x.Float64()
-		return f
-	case string:
-		var f float64
-		fmt.Sscanf(x, "%g", &f)
-		return f
-	}
-	return 0
-}
-
-// query 执行一条 SQL，返回原始行。
-func (f *TDFeed) query(sql string) ([][]any, error) {
-	req, err := http.NewRequest("POST", f.base, strings.NewReader(sql))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", f.auth)
-	resp, err := f.hc.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-	var out struct {
-		Code int     `json:"code"`
-		Desc string  `json:"desc"`
-		Data [][]any `json:"data"`
-		Cols [][]any `json:"column_meta"`
-	}
-	if err := json.Unmarshal(body, &out); err != nil {
-		return nil, fmt.Errorf("TDengine 返回无法解析：%s", truncate(string(body), 200))
-	}
-	if out.Code != 0 {
-		return nil, fmt.Errorf("TDengine 错误 %d: %s", out.Code, out.Desc)
-	}
-	return out.Data, nil
-}
-
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n] + "..."
 }

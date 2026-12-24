@@ -93,7 +93,7 @@ func ff(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) }
 
 // BarsCached 先查本地缓存，未命中则从 tick 合成并写回。
 //
-// 为什么要缓存：单品种 3.8 年约有 1800 万条 tick，REST 拉取 + JSON 解析要几十秒到数分钟；
+// 为什么要缓存：单品种 3.8 年约有 1800 万条 tick，taosWS 拉取 + 逐行 Scan 要几十秒到数分钟；
 // 而合成后的 30m bar 只有 2 万根。参数扫描时区间不变，缓存命中后是毫秒级。
 // 返回 fromCache 便于在报告里标注数据是否来自缓存。
 func (f *TDFeed) BarsCached(cacheDir, symbol string, from, to, period int64) (bars []Bar, fromCache bool, err error) {

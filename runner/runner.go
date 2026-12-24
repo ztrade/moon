@@ -155,7 +155,7 @@ func Main() {
 		jsonOut    = flag.Bool("json", false, "结果以 JSON 打到 stdout（替代文本报告）")
 		reportJSON = flag.String("report-json", "", "结果另存为 JSON 文件（文本报告照常打印）")
 		verbose    = flag.Bool("verbose", false, "打印策略日志")
-		tdURL      = flag.String("td-url", "http://127.0.0.1:6041/rest/sql", "TDengine REST 地址（tick 模式用）")
+		tdURL      = flag.String("td-url", "ws://127.0.0.1:6041", "TDengine WebSocket 地址（taosWS，tick 模式用）")
 		tdUser     = flag.String("td-user", "root", "TDengine 用户名")
 		tdPass     = flag.String("td-pass", "taosdata", "TDengine 密码")
 		cacheDir   = flag.String("cache", defaultCacheDir(), "合成 bar 的本地缓存目录（空=不缓存）")

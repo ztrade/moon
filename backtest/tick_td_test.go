@@ -12,6 +12,7 @@ func TestTDFeedProbe(t *testing.T) {
 	if err != nil {
 		t.Skipf("TDengine 不可用：%v", err)
 	}
+	defer f.Close()
 	t.Logf("主连表 = %s  mult=%.0f", f.Table(), f.mult)
 
 	// 取 2026-08-03（周一）日盘某一小时

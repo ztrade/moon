@@ -328,6 +328,7 @@ type TickFeed interface {
 - `moon.AggregateTicks(ticks []Tick, period int64) []Bar`：纯函数，period 为**秒**
   （1m=60、30m=1800）。
 - `moon.NewTDFeed(baseURL, user, pass, symbol string, mult float64) (*TDFeed, error)`：
+  baseURL 为 WebSocket 地址（默认 `ws://127.0.0.1:6041`，支持 `wss://`/`host:port`）；
   symbol 小写；自动解析 `ctp` 库中 `t_<code>_____<16位hex>` 主连子表。
 - `(*TDFeed).Ticks(from, to)`：实现 `TickFeed`，按天缓存。
 - `(*TDFeed).BarsFromTicks(from, to, period)`：分段拉 tick 合成 bar。
@@ -335,6 +336,7 @@ type TickFeed interface {
   未命中再合成并写回；period 同样是**秒**。返回 `(bars, fromCache, err)`。
 - `(*TDFeed).Reset()`：清空已加载的日缓存。批量合成后调用可释放区间末尾的
   日数据，避免组合回测按品种数放大内存；之后按需重新加载。
+- `(*TDFeed).Close()`：关闭底层 taosWS 连接池。
 - `(*TDFeed).SetCacheWindow(prefetch, keep)`：调整日缓存的预取/保留天数
   （默认 8/16）。组合回测里每个品种一份 feed，runner 会调成 2/2 控制内存。
 - 缓存默认目录 `~/.cache/moon`；key 含品种、周期、区间、乘数与合成口径版本。
@@ -404,7 +406,7 @@ func main() { runner.Main() }
 | `-json` | `false` | 报告 JSON 打到 stdout |
 | `-report-json` | 空 | 报告 JSON 写入文件（文本报告照常打印） |
 | `-verbose` | `false` | 打印策略日志 |
-| `-td-url` | `http://127.0.0.1:6041/rest/sql` | TDengine REST |
+| `-td-url` | `ws://127.0.0.1:6041` | TDengine WebSocket（taosWS） |
 | `-td-user` / `-td-pass` | `root` / `taosdata` | TDengine 认证 |
 | `-cache` | `~/.cache/moon` | bar 缓存目录；空=禁用 |
 | `-contract` | 空 | 具体合约，启用 spec 规则 |

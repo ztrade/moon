@@ -261,7 +261,7 @@ runner 直接支持：
 | `-spec` | 内置表 | 品种参数 JSON（乘数/保证金/手续费） |
 | `-contract` | 空 | 具体合约（如 `fu2607`）；给了才启用按合约/月份费率 |
 | `-cache` | `~/.cache/moon` | 合成 bar 本地缓存；`""` 禁用 |
-| `-td-url` / `-td-user` / `-td-pass` | `127.0.0.1:6041` / `root` / `taosdata` | TDengine REST |
+| `-td-url` / `-td-user` / `-td-pass` | `ws://127.0.0.1:6041` / `root` / `taosdata` | TDengine WebSocket（taosWS） |
 | `-json` / `-report-json` / `-out` | — | stdout JSON / JSON 文件 / 逐笔 CSV |
 | `-verbose` | `false` | 打印策略 `Log` |
 | `-dump-spec` | — | 导出当前品种参数 JSON 模板 |
