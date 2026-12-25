@@ -134,6 +134,53 @@ func (s *Spread) OnBar(c moon.Context) {
 分品种拆解（`per_symbol`：腿数/回合/R/净收益/成本）；`-symbols` 只给一个品种
 时仍按组合入口运行，报告形状不变。
 
+## 换月回测（主连）
+
+主连在换月处会跳空，直接按主连价格撮合会把基差跳空算成虚假盈亏。moon 用**本地
+冻结的换月表 JSON** 处理换月，回测运行期不联网取映射：
+
+```bash
+# 1) 显式生成（或刷新）换月表：优先调 ctpmonitor /rolls，失败回退 TDengine 推导
+/tmp/bt -roll-sync -symbol ap -roll-file rolls/ap.json \
+  -roll-url http://127.0.0.1:8000 -roll-source auto \
+  -start 2023-01-01 -end 2026-11-01
+
+# 只用 TDengine 逐合约 tick/OI 推导（不配 -roll-url 时的行为）
+/tmp/bt -roll-sync -symbol ap -roll-file rolls/ap.json \
+  -roll-rule oi_lead_2d -start 2023-01-01 -end 2026-11-01
+
+# 2) 回测读取本地换月表（默认换月前强平 flat，默认历史价差复权 diff）
+/tmp/bt -strategy my -symbol ap -roll-file rolls/ap.json -start 2023-01-01 -end 2026-11-01
+
+# 自动移仓 + 比例复权
+/tmp/bt -strategy my -symbol ap -roll-file rolls/ap.json -roll-mode transfer -roll-adjust ratio
+
+# 组合：按 rolls/<symbol>.json 读取
+/tmp/bt -strategy spread -symbols ap,eb -roll-dir rolls -start 2023-01-01 -end 2026-11-01
+```
+
+换月表要点：
+
+- 文件是冻结的数据口径，含 `symbol/initial/rule/coverage/rolls` 和 `switch_ts`；
+  回测区间超出 `coverage` 会直接报错，需重新 `-roll-sync`。换月表 hash 会写进
+  报告、Tag 指纹与 bar 缓存文件名，换表不会静默复用旧缓存。
+- `-roll-mode flat`（默认）：换月遇到新合约第一笔行情前，撤销旧合约挂单并按旧
+  合约最后一笔行情平仓（`ExitRoll`），不持仓跳过换月跳空；
+  `transfer`：旧合约平仓 + 新合约等量开仓，两边计手续费与盘口冲击，止损/止盈
+  按换月价差平移，真实换月成本进入权益；`none`：退回旧的主进行为。
+- `-roll-adjust diff|ratio|none`：只影响策略 `History/HistoryOf` 返回的连续价格
+  副本（锚定当前真实合约，最新 bar 与盘口同价），成交、止损止盈与权益始终用
+  真实合约原始价。`TDFeed` 按换月表读取逐合约子表并给 `Tick/Bar` 打 `Contract`；
+  费率/保证金按 `Spec.Effective(contract)` 随合约切换。
+- 结果 `Result.Rolls` / 报告与文本输出会列出每次换月的旧/新合约、时间、参考价、
+  手数与费用；`Trade.Contract/ExitContract` 标明实际成交合约。
+- `-roll-sync` 默认 `-roll-source auto`：配置了 `-roll-url` 时优先调 ctpmonitor
+  `GET /rolls`（其 `rule` 记为 `ctpmonitor:juejin_main@v1`，同步时补 `switchTs/initial`），
+  失败则警告并回退 TDengine 推导；也可用 `-roll-source ctpmonitor|tdengine` 强制指定。
+- TDengine 推导规则默认 `oi_lead_2d`（新合约持仓量连续 2 个交易日领先，下一交易日
+  首个行情时刻切换），也支持 `volume_lead_Nd`。规则只看当时已知日度快照，不用未来
+  数据反推历史主力。
+
 ## 实盘交易（CTP）
 
 实盘引擎在根包 `moon`，只依赖 `QuoteFeed` / `Broker` 两个接口；CTP 的
@@ -320,7 +367,9 @@ go test ./...   # 毫秒级
   `live/runner` 可通过 `history_url` 配置 HTTP 历史 K 线预热；自定义源可用 `LiveConfig.History` 注入
 - **CTP 适配器依赖 cgo**：`live/ctp` 需要 g++ 与 Linux64 动态库，纯回测只 import 根包
   不触发 cgo；盯盘界面应消费 `LiveEngine.Events()/Snapshot()` 而不是直接复用 CTP 适配器
-- **主力连续 tick**：换月处的跳空未剔除，换月附近的分型与 ATR 可能被污染
+- **主连换月需显式换月表**：不传 `-roll-file/-roll-dir` 时仍按旧的主连原始序列跑，
+  换月跳空未处理；传入本地换月表后由引擎按 `flat/transfer` 处理换月，交易时才不会
+  把基差跳空算成盈亏。换月表覆盖不足会报错，需先 `-roll-sync` 更新
 - **组合风控仍由策略负责**：引擎共享现金与保证金，但不替你实现「同链只留一仓」、
   「最多同时持有 N 个品种」这类规则；按 `PositionOf`/`HistoryOf` 自己判断
 - **组合不做跨品种对冲保证金**：保证金逐品种全额相加，套利/锁仓组合的真实

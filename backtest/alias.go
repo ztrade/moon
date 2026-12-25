@@ -18,6 +18,7 @@ type ExitReason = core.ExitReason
 type Position = core.Position
 type Trade = core.Trade
 type Context = core.Context
+type ContractContext = core.ContractContext
 type Strategy = core.Strategy
 type Order = core.Order
 type ParamDef = core.ParamDef
@@ -26,6 +27,12 @@ type RiskStats = core.RiskStats
 type Stats = core.Stats
 type DailyCross = core.DailyCross
 type DailyReturnsEnd = core.DailyReturnsEnd
+type RollSchedule = core.RollSchedule
+type Roll = core.Roll
+type RollCoverage = core.RollCoverage
+type RollRecord = core.RollRecord
+type RollMode = core.RollMode
+type AdjustMode = core.AdjustMode
 
 const (
 	Flat  = core.Flat
@@ -37,6 +44,15 @@ const (
 	ExitFlat   = core.ExitFlat
 	ExitSignal = core.ExitSignal
 	ExitEnd    = core.ExitEnd
+	ExitRoll   = core.ExitRoll
+
+	RollNone     = core.RollNone
+	RollFlat     = core.RollFlat
+	RollTransfer = core.RollTransfer
+
+	AdjustNone  = core.AdjustNone
+	AdjustDiff  = core.AdjustDiff
+	AdjustRatio = core.AdjustRatio
 
 	OrderPending  = core.OrderPending
 	OrderWorking  = core.OrderWorking

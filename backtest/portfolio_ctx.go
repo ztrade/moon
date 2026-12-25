@@ -20,6 +20,9 @@ func (c *portfolioCtx) Tick() *Tick { return c.tick }
 
 func (c *portfolioCtx) Symbol() string { return c.sym.code }
 
+// Contract 当前品种正在交易的真实合约（换月后切换）。
+func (c *portfolioCtx) Contract() string { return c.sym.contract }
+
 func (c *portfolioCtx) Symbols() []string {
 	out := make([]string, len(c.e.codes))
 	copy(out, c.e.codes)
@@ -49,6 +52,11 @@ func (c *portfolioCtx) HistoryOf(symbol string, n int) []Bar {
 	}
 	out := make([]Bar, hi-lo+1)
 	copy(out, s.bars[lo:hi+1])
+	if s.adjust != nil {
+		for i := range out {
+			s.adjust.apply(&out[i], s.roll)
+		}
+	}
 	return out
 }
 

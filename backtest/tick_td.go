@@ -24,8 +24,16 @@ import (
 // 缓存策略：一次载入一整天（约 1.8 万条），命中即复用。
 // 引擎按 bar 顺序推进，所以缓存命中率接近 100%。
 type TDFeed struct {
-	db    *sql.DB
-	table string
+	db     *sql.DB
+	symbol string
+	table  string
+	// schedule 非空时按换月表读取逐合约子表，并给 tick 打上 Contract。
+	schedule *RollSchedule
+	// multFor 按真实合约返回合约乘数；nil 时统一用 mult（旧行为）。
+	multFor func(contract string) float64
+	// tables 缓存 contract -> 子表名（换月模式懒解析）。
+	tablesMu sync.Mutex
+	tables   map[string]string
 	// mult 合约乘数。★ 关键口径：
 	//   ctp.market 存的是**原始报价**（元/吨、元/桶），
 	//   而本库内部统一用**每手名义价**（原始价 × mult）。
@@ -42,9 +50,15 @@ type TDFeed struct {
 	// 组合回测里每个品种各有一份 TDFeed，窗口内存按品种数放大；
 	// 用 SetCacheWindow 给组合回测调小预取/保留天数。
 	wmu          sync.Mutex
-	win          map[int64]*dayLoad
+	win          map[dayKey]*dayLoad
 	prefetchDays int64
 	keepDays     int64
+}
+
+// dayKey 日缓存键：按合约隔离，否则换月后同一天新旧合约会互相覆盖。
+type dayKey struct {
+	contract string
+	day      int64
 }
 
 // 预取并发天数。8 天在途、每天约 4MB 解析后内存，约 35MB 峰值；
@@ -97,6 +111,29 @@ func tdWSDSN(baseURL, user, pass string) string {
 // 数据质量（缺口、补数、异常快照）属于采集入库侧的职责，
 // 框架在这里再做一遍过滤只会把数据问题藏进回测逻辑里。
 func NewTDFeed(baseURL, user, pass, symbol string, mult float64) (*TDFeed, error) {
+	return newTDFeed(baseURL, user, pass, symbol, mult, nil, nil)
+}
+
+// NewTDFeedWithRoll 构造带换月表的 tick 源：按 schedule 在合约段内读取对应
+// 真实合约子表（如 AP2701），给每笔 Tick.Contract 打标，并按 multFor(contract)
+// 把原始报价换算成每手名义价（nil 时沿用 mult）。合约子表首次用到时才解析。
+func NewTDFeedWithRoll(baseURL, user, pass, symbol string, mult float64,
+	schedule *RollSchedule, multFor func(contract string) float64) (*TDFeed, error) {
+	if schedule == nil {
+		return nil, fmt.Errorf("moon: NewTDFeedWithRoll 需要换月表")
+	}
+	if err := schedule.Validate(); err != nil {
+		return nil, err
+	}
+	symbol = strings.ToLower(strings.TrimSpace(symbol))
+	if !strings.EqualFold(schedule.Symbol, symbol) {
+		return nil, fmt.Errorf("moon: 换月表品种 %q 与 symbol %q 不一致", schedule.Symbol, symbol)
+	}
+	return newTDFeed(baseURL, user, pass, symbol, mult, schedule, multFor)
+}
+
+func newTDFeed(baseURL, user, pass, symbol string, mult float64,
+	schedule *RollSchedule, multFor func(contract string) float64) (*TDFeed, error) {
 	if user == "" {
 		user = "root"
 	}
@@ -112,17 +149,23 @@ func NewTDFeed(baseURL, user, pass, symbol string, mult float64) (*TDFeed, error
 	}
 	f := &TDFeed{
 		db:           db,
+		symbol:       strings.ToLower(strings.TrimSpace(symbol)),
 		mult:         mult,
-		win:          map[int64]*dayLoad{},
+		multFor:      multFor,
+		schedule:     schedule,
+		tables:       map[string]string{},
+		win:          map[dayKey]*dayLoad{},
 		prefetchDays: tdPrefetchDays,
 		keepDays:     tdKeepDays,
 	}
-	tbl, err := f.resolve(strings.ToLower(symbol))
-	if err != nil {
-		db.Close()
-		return nil, err
+	if schedule == nil {
+		tbl, err := f.resolve(strings.ToLower(symbol))
+		if err != nil {
+			db.Close()
+			return nil, err
+		}
+		f.table = tbl
 	}
-	f.table = tbl
 	return f, nil
 }
 
@@ -134,8 +177,26 @@ func (f *TDFeed) Close() error {
 	return f.db.Close()
 }
 
-// Table 返回解析到的主连子表名（便于核对）。
+// Table 返回解析到的主连子表名（便于核对）；换月模式下主连表未解析时为空。
 func (f *TDFeed) Table() string { return f.table }
+
+// RollScheduleID 返回当前换月表的 16 位哈希；未启用换月时为空。
+func (f *TDFeed) RollScheduleID() string {
+	if f.schedule == nil {
+		return ""
+	}
+	return f.schedule.ID()
+}
+
+// multOf 返回某合约的乘数；未配置 resolver 时统一用基础乘数。
+func (f *TDFeed) multOf(contract string) float64 {
+	if f.multFor != nil && contract != "" {
+		if m := f.multFor(contract); m > 0 {
+			return m
+		}
+	}
+	return f.mult
+}
 
 // SetCacheWindow 调整日缓存的预取/保留天数（0 表示不预取/不保留历史）。
 //
@@ -164,8 +225,63 @@ func (f *TDFeed) SetCacheWindow(prefetchDays, keepDays int) {
 // 所以在批量合成结束后主动释放，把内存换成一两次多余的按天查询。
 func (f *TDFeed) Reset() {
 	f.wmu.Lock()
-	f.win = map[int64]*dayLoad{}
+	f.win = map[dayKey]*dayLoad{}
 	f.wmu.Unlock()
+}
+
+// matchContractTable 从 ins_tables 的表名里匹配某真实合约的子表。
+// 与 ctpmonitor tableName 规则一致：t_<sanitized contract>_<16位hex>；
+// 大小写不敏感，兼容历史上旧表名。
+func matchContractTable(contract string, names []string) (string, bool) {
+	contract = strings.TrimSpace(contract)
+	if contract == "" {
+		return "", false
+	}
+	sanitize := regexp.MustCompile(`[^0-9A-Za-z_]`).ReplaceAllString(contract, "_")
+	re := regexp.MustCompile(`(?i)^t_` + regexp.QuoteMeta(sanitize) + `_[0-9a-f]{16}$`)
+	sorted := append([]string(nil), names...)
+	sort.Strings(sorted)
+	for _, n := range sorted {
+		if re.MatchString(n) {
+			return n, true
+		}
+	}
+	return "", false
+}
+
+// resolveContract 在 information_schema 里找真实合约子表（带缓存）。
+func (f *TDFeed) resolveContract(contract string) (string, error) {
+	f.tablesMu.Lock()
+	if tbl, ok := f.tables[contract]; ok {
+		f.tablesMu.Unlock()
+		return tbl, nil
+	}
+	f.tablesMu.Unlock()
+
+	rows, err := f.db.Query("select table_name from information_schema.ins_tables where db_name='ctp'")
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return "", err
+		}
+		names = append(names, name)
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	tbl, ok := matchContractTable(contract, names)
+	if !ok {
+		return "", fmt.Errorf("TDengine 里找不到合约 %s 的 tick 表（t_%s_<16hex>）", contract, contract)
+	}
+	f.tablesMu.Lock()
+	f.tables[contract] = tbl
+	f.tablesMu.Unlock()
+	return tbl, nil
 }
 
 // resolve 在 information_schema 里找出该品种的主连子表。
@@ -204,13 +320,40 @@ func (f *TDFeed) Ticks(from, to int64) ([]Tick, error) {
 	if to <= from {
 		return nil, nil
 	}
-	var out []Tick
-	for day := from - from%86400; day < to; day += 86400 {
-		ts, err := f.loadDay(day)
-		if err != nil {
-			return nil, err
+	if f.schedule == nil {
+		var out []Tick
+		for day := from - from%86400; day < to; day += 86400 {
+			ts, err := f.loadDay("", day)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, tickRange(ts, from, to)...)
 		}
-		out = append(out, tickRange(ts, from, to)...)
+		return out, nil
+	}
+	segs, err := f.schedule.Segments(from, to)
+	if err != nil {
+		return nil, err
+	}
+	var out []Tick
+	for _, seg := range segs {
+		if seg.To <= seg.From {
+			continue
+		}
+		for day := seg.From - seg.From%86400; day < seg.To; day += 86400 {
+			ts, err := f.loadDay(seg.Contract, day)
+			if err != nil {
+				return nil, err
+			}
+			a, b := seg.From, seg.To
+			if day > a {
+				a = day
+			}
+			if day+86400 < b {
+				b = day + 86400
+			}
+			out = append(out, tickRange(ts, a, b)...)
+		}
 	}
 	return out, nil
 }
@@ -232,34 +375,37 @@ func tickRange(ts []Tick, from, to int64) []Tick {
 // loadDay 返回某一天的 tick。窗口里已有就等它加载完；没有则现发起，
 // 同时把后面 prefetchDays 天也丢给后台并发加载——引擎按天顺序推进，
 // 等它走到下一天时数据通常已就绪，串行调用因此能吃满多核。
-func (f *TDFeed) loadDay(day int64) ([]Tick, error) {
+func (f *TDFeed) loadDay(contract string, day int64) ([]Tick, error) {
 	f.wmu.Lock()
-	e := f.ensureLocked(day)
-	f.prefetchLocked(day)
+	e := f.ensureLocked(contract, day)
+	f.prefetchLocked(contract, day)
 	f.evictLocked(day)
 	f.wmu.Unlock()
 	<-e.done
 	return e.ts, e.err
 }
 
-// ensureLocked 取或建某天的加载任务（调用方必须持有 wmu）。
-func (f *TDFeed) ensureLocked(day int64) *dayLoad {
-	if e, ok := f.win[day]; ok {
+// ensureLocked 取或建某合约某天的加载任务（调用方必须持有 wmu）。
+func (f *TDFeed) ensureLocked(contract string, day int64) *dayLoad {
+	k := dayKey{contract: contract, day: day}
+	if e, ok := f.win[k]; ok {
 		return e
 	}
 	e := &dayLoad{done: make(chan struct{})}
-	f.win[day] = e
+	f.win[k] = e
 	go func() {
-		e.ts, e.err = f.loadDayDirect(day)
+		e.ts, e.err = f.loadDayDirect(contract, day)
 		close(e.done)
 	}()
 	return e
 }
 
-// prefetchLocked 并发预取 day 之后的若干天（调用方必须持有 wmu）。
-func (f *TDFeed) prefetchLocked(day int64) {
+// prefetchLocked 并发预取同合约 day 之后的若干天（调用方必须持有 wmu）。
+// 换月点之后的新合约会在首次用到时按需加载；这里只预取当前合约，
+// 不影响正确性，只影响跨换月当天首次查询的延迟。
+func (f *TDFeed) prefetchLocked(contract string, day int64) {
 	for i := int64(1); i <= f.prefetchDays; i++ {
-		f.ensureLocked(day + i*86400)
+		f.ensureLocked(contract, day+i*86400)
 	}
 }
 
@@ -267,20 +413,29 @@ func (f *TDFeed) prefetchLocked(day int64) {
 // 仍在加载的不删：删了会让已经拿到 *dayLoad 的调用方等不到 done。
 func (f *TDFeed) evictLocked(day int64) {
 	cut := day - f.keepDays*86400
-	for d, e := range f.win {
-		if d >= cut {
+	for k, e := range f.win {
+		if k.day >= cut {
 			continue
 		}
 		select {
 		case <-e.done:
-			delete(f.win, d)
+			delete(f.win, k)
 		default:
 		}
 	}
 }
 
 // loadDayDirect 直接向 TDengine 拉一天（不碰窗口，可被多个 goroutine 并发调用）。
-func (f *TDFeed) loadDayDirect(day int64) ([]Tick, error) {
+func (f *TDFeed) loadDayDirect(contract string, day int64) ([]Tick, error) {
+	table := f.table
+	if f.schedule != nil && contract != "" {
+		tbl, err := f.resolveContract(contract)
+		if err != nil {
+			return nil, err
+		}
+		table = tbl
+	}
+	mult := f.multOf(contract)
 	// 取 5 档价 + 量：成交必须按对手方挂单量逐档吃，只取一档价会低估成本
 	// （实测 AP 一档量中位仅 11 手、p10 仅 2 手，而手数可达 10 手）。
 	sqlText := fmt.Sprintf(
@@ -288,7 +443,7 @@ func (f *TDFeed) loadDayDirect(day int64) ([]Tick, error) {
 			"bid_price1,bid_volume1,bid_price2,bid_volume2,bid_price3,bid_volume3,bid_price4,bid_volume4,bid_price5,bid_volume5,"+
 			"ask_price1,ask_volume1,ask_price2,ask_volume2,ask_price3,ask_volume3,ask_price4,ask_volume4,ask_price5,ask_volume5 "+
 			"from ctp.%s where ts >= '%s' and ts < '%s' order by ts",
-		f.table, utcISO(day), utcISO(day+86400))
+		table, utcISO(day), utcISO(day+86400))
 	rows, err := f.db.Query(sqlText)
 	if err != nil {
 		return nil, err
@@ -320,13 +475,14 @@ func (f *TDFeed) loadDayDirect(day int64) ([]Tick, error) {
 		// 除以 1000 得秒；保留小数以区分同秒两笔快照。
 		t := Tick{
 			Ts:         float64(tsMs) / 1000.0,
-			Last:       lastPrice * f.mult,
+			Contract:   contract,
+			Last:       lastPrice * mult,
 			Volume:     float64(volume),
 			TradingDay: tradingDay,
 		}
 		for i := 0; i < 5; i++ {
-			t.Bids[i] = Level{Px: bidPx[i] * f.mult, Vol: bidVol[i]}
-			t.Asks[i] = Level{Px: askPx[i] * f.mult, Vol: askVol[i]}
+			t.Bids[i] = Level{Px: bidPx[i] * mult, Vol: bidVol[i]}
+			t.Asks[i] = Level{Px: askPx[i] * mult, Vol: askVol[i]}
 		}
 		if t.Last <= 0 {
 			continue
@@ -365,7 +521,22 @@ func (f *TDFeed) BarsFromTicks(from, to int64, period int64) ([]Bar, error) {
 	if err != nil {
 		return nil, err
 	}
-	return a.Result(), nil
+	bars := a.Result()
+	if f.schedule != nil {
+		// 换月点若落在某根 bar 的桶中间，TickAgg 会按合约拆出两根同 Start 的
+		// bar：旧合约的部分 bar 与（若有成交的）新合约 bar。同一时间窗口不能有
+		// 两根 bar（否则引擎会重复拉取该窗口的 tick），保留新合约那根。
+		out := make([]Bar, 0, len(bars))
+		for _, b := range bars {
+			if n := len(out); n > 0 && b.Start == out[n-1].Start {
+				out[n-1] = b
+				continue
+			}
+			out = append(out, b)
+		}
+		bars = out
+	}
+	return bars, nil
 }
 
 // forEachDay 逐天拉取 tick 并立即回调，不让所有天的数据同时驻留内存。
@@ -375,7 +546,27 @@ func (f *TDFeed) BarsFromTicks(from, to int64, period int64) ([]Bar, error) {
 // 而内存峰值从「30 天合计」降到「单天」。
 func (f *TDFeed) forEachDay(from, to int64, fn func(day int64, ts []Tick) error) error {
 	for day := from - from%86400; day < to; day += 86400 {
-		ts, err := f.loadDay(day)
+		if f.schedule == nil {
+			ts, err := f.loadDay("", day)
+			if err != nil {
+				return err
+			}
+			if err := fn(day, ts); err != nil {
+				return err
+			}
+			continue
+		}
+		a, b := from, to
+		if day > a {
+			a = day
+		}
+		if day+86400 < b {
+			b = day + 86400
+		}
+		if b <= a {
+			continue
+		}
+		ts, err := f.Ticks(a, b)
 		if err != nil {
 			return err
 		}

@@ -16,6 +16,12 @@ type TickSizer interface {
 	TickSize() float64
 }
 
+// ContractContext 是可选扩展：换月回测里返回当前正在交易的真实合约。
+// 策略可 type-assert 使用，不影响既有 Context 实现。
+type ContractContext interface {
+	Contract() string
+}
+
 type Context interface {
 	// History 返回当前品种最近 n 根已收盘 K 线（含当前根），不足则返回全部。
 	// 返回的是副本，调用方修改不会影响引擎。

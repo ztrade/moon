@@ -250,7 +250,7 @@ awk -F, 'NR>1 {c[$NF]++} END {for (k in c) print k, c[k]}' out/ap-trades.csv
 ```
 
 CSV 列：`tag, openId, symbol, seq, dir, entryTs, exitTs, entryPx, exitPx,
-lots, stopPx, risk, r, fees, reason`。
+lots, stopPx, risk, r, fees, reason, contract, exitContract`。
 
 ## 5. 使用外部品种参数
 
@@ -270,7 +270,26 @@ lots, stopPx, risk, r, fees, reason`。
 ```
 
 `-contract` 只改变费率/保证金口径，不改变价格序列（仍是主连），
-不能当成真实逐合约回测。
+不能当成真实逐合约回测；真实换月回测用本地换月表：
+
+```bash
+# 先从 ctpmonitor /rolls 生成并冻结换月表（配 -roll-url 时优先，失败回退 TDengine）
+/tmp/bt -roll-sync -symbol fu -roll-file rolls/fu.json   -roll-url http://127.0.0.1:8000 -roll-source auto -start 2023-01-01 -end 2026-11-01
+
+# 也支持完全用 TDengine 逐合约 OI/成交量推导
+/tmp/bt -roll-sync -symbol fu -roll-file rolls/fu.json   -roll-source tdengine -roll-rule oi_lead_2d -start 2023-01-01 -end 2026-11-01
+
+# 回测读取本地换月表；默认 flat 换月前强平，diff 只复权 History
+/tmp/bt -strategy donchian -symbol fu -roll-file rolls/fu.json   -start 2023-01-01 -end 2026-11-01
+
+# 自动移仓 + 比例复权
+/tmp/bt -strategy donchian -symbol fu -roll-file rolls/fu.json   -roll-mode transfer -roll-adjust ratio -start 2023-01-01 -end 2026-11-01
+```
+
+换月表 `coverage` 必须覆盖回测区间，否则直接报错；主要字段：`symbol/initial/
+rule/coverage/rolls[{trading_day,switch_ts,old,new,reason}]`。`Result.Rolls` 和
+报告会列出实际换月的旧/新合约、参考价、手数与费用；`Trade.Contract/ExitContract`
+标明成交合约。策略默认看复权后的连续 `History`，成交/止损/权益仍按真实合约价。
 
 ## 6. 常见错误清单
 
@@ -339,5 +358,5 @@ eng, err := live.NewLive(strat, live.LiveConfig{
 
 实盘差异：`OnBar` 下单直接发真实委托（对手价限价）；止损/止盈由引擎本地盯 tick
 触发并追价；持仓/资金以柜台回报为准；重启恢复保护价与策略状态需要 `StatePath`
-（策略内部状态还需实现 `StatefulStrategy`）；合约换月需人工换配置/重启。不要同时
+（策略内部状态还需实现 `StatefulStrategy`）；实盘仍只交易具体合约，合约换月需人工换配置/重启（本地换月表只用于回测）。不要同时
 在 supermoon 和 moon 各起一套 CTP 交易链路。

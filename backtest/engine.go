@@ -3,6 +3,7 @@ package backtest
 import (
 	"fmt"
 	"math"
+	"strings"
 )
 
 // Config 一次回测的配置。
@@ -45,6 +46,15 @@ type Config struct {
 	// Contract 具体合约代码（如 "fu2607"）。给定时 Spec.Rules 里按合约/月份
 	// 分化的费率与保证金才会生效；用主力连续回测时留空，只用品种默认值。
 	Contract string
+	// RollSchedule 本地加载的主力连续换月表。为 nil 时保持旧的单合约/主连行为。
+	// 启用后每个真实合约的费率、保证金按 Spec.Effective(contract) 分别计算。
+	RollSchedule *RollSchedule
+	// RollMode 换月处理方式：flat（默认，换月前强平）或 transfer（自动移仓）。
+	// 给 RollSchedule 但留空时按 RollFlat 处理；RollNone 表示忽略换月表。
+	RollMode RollMode
+	// AdjustMode 策略 History/HistoryOf 的连续复权口径（diff 默认 / ratio / none）。
+	// 成交与权益始终用真实合约原始价，不受它影响。
+	AdjustMode AdjustMode
 	// TickSize 可选最小变动价位（每手名义价口径），供策略通过 TickSizer 使用。
 	TickSize float64
 }
@@ -70,6 +80,8 @@ type Result struct {
 	// Symbols 本次回测涉及的品种（有序）。单品种为 []string{Spec.Code}，
 	// 组合回测为全部品种；逐笔记录里的 Trade.Symbol 仍是各自品种。
 	Symbols []string
+	// Rolls 实际触发的换月记录（按发生顺序；含平仓/移仓动作与成本）。
+	Rolls []RollRecord
 }
 
 // engine 回测引擎。零值不可用，必须用 Run 创建。
@@ -144,9 +156,16 @@ type engine struct {
 	tickBar    int
 	tickLoaded bool
 	tickCache  []Tick
-	// spec 是 cfg.Spec.Effective(cfg.Contract) 的结果，启动时算一次，
-	// 之后所有计算都用它，避免每笔都重新匹配规则。
-	spec Spec
+	// baseSpec 是未折叠规则的品种规格；spec 是当前合约生效规格。
+	// 换月时随着合同切换重新 Effective，费率/保证金/乘数口径都跟真实合约走。
+	baseSpec Spec
+	spec     Spec
+	// contract 当前正在交易的真实合约；无换月表时等于 cfg.Contract。
+	contract string
+	// adjust 策略 History 的连续复权参数（只影响返回值副本）。
+	adjust *rollAdjust
+	// rolls 实际触发的换月记录。
+	rolls []RollRecord
 	// curTs 当前成交时刻（秒）；0 表示未在处理某笔行情，回落到 bar 起点。
 	curTs int64
 }
@@ -180,9 +199,61 @@ func Run(s Strategy, cfg Config) (*Result, error) {
 	if err := cfg.Spec.Validate(); err != nil {
 		return nil, fmt.Errorf("moon: %w", err)
 	}
+	// 换月配置校验：换月表必须自洽且与品种匹配；非法映射直接失败，不能带病回测。
+	if cfg.RollSchedule != nil {
+		if err := cfg.RollSchedule.Validate(); err != nil {
+			return nil, err
+		}
+		if !strings.EqualFold(cfg.RollSchedule.Symbol, cfg.Spec.Code) {
+			return nil, fmt.Errorf("moon: 换月表品种 %q 与 Spec.Code %q 不一致",
+				cfg.RollSchedule.Symbol, cfg.Spec.Code)
+		}
+		if cfg.RollMode == "" {
+			cfg.RollMode = RollFlat
+		}
+		if cfg.RollMode == RollNone {
+			cfg.RollSchedule = nil // 显式关闭换月：退回旧的主连行为
+		}
+	} else {
+		if cfg.RollMode != "" && cfg.RollMode != RollNone {
+			return nil, fmt.Errorf("moon: 启用换月模式 %q 但未提供 RollSchedule", cfg.RollMode)
+		}
+		cfg.RollMode = RollNone
+	}
+	if cfg.RollMode != "" && cfg.RollMode != RollNone && cfg.RollMode != RollFlat && cfg.RollMode != RollTransfer {
+		return nil, fmt.Errorf("moon: 未知换月模式 %q", cfg.RollMode)
+	}
+	if cfg.AdjustMode != "" && cfg.AdjustMode != AdjustNone && cfg.AdjustMode != AdjustDiff && cfg.AdjustMode != AdjustRatio {
+		return nil, fmt.Errorf("moon: 未知复权口径 %q", cfg.AdjustMode)
+	}
+	if cfg.RollSchedule != nil && cfg.AdjustMode == "" {
+		cfg.AdjustMode = AdjustDiff
+	}
+	if cfg.AdjustMode == "" {
+		cfg.AdjustMode = AdjustNone
+	}
+	if err := checkRollCoverage(cfg.RollSchedule, cfg.From, cfg.To, cfg.Bars, cfg.BarSeconds); err != nil {
+		return nil, err
+	}
+	// 初始合约：有换月表时按回测起点从表里取；没有时沿用 Contract。
+	contract := cfg.Contract
+	if cfg.RollSchedule != nil {
+		startTs := cfg.Bars[0].Start
+		if cfg.From > 0 {
+			startTs = cfg.From
+		}
+		c, err := cfg.RollSchedule.ContractAt(startTs)
+		if err != nil {
+			return nil, fmt.Errorf("moon: 换月表无法确定起点合约: %w", err)
+		}
+		contract = c
+	}
 	// 按合约/月份折叠规则，之后所有计算都用这一份，避免每笔重复匹配。
 	// Contract 为空时只用品种默认值（主力连续回测的常态），按月份分化的费率不生效。
-	e := &engine{cfg: cfg, str: s, cash: cfg.InitEquity, spec: cfg.Spec.Effective(cfg.Contract), tk: -1}
+	e := &engine{cfg: cfg, str: s, cash: cfg.InitEquity, tk: -1,
+		baseSpec: cfg.Spec, contract: contract, spec: cfg.Spec.Effective(contract)}
+	e.spec = e.specFor(contract)
+	e.adjust = newRollAdjust(cfg.AdjustMode, contract)
 	e.equity = make([]float64, len(cfg.Bars))
 	if cfg.BarSeconds <= 0 {
 		e.warns = append(e.warns, "BarSeconds<=0：tick 窗口按 60s 回落；若 bar 周期不是 1m，行情窗口与 bar 错位，结果不可信")
@@ -254,6 +325,7 @@ func Run(s Strategy, cfg Config) (*Result, error) {
 		Fees:      e.fees, Bars: len(cfg.Bars), Rejected: e.rejected, Warnings: e.warns,
 		MaxDD: mdd, Risk: CalcRisk(daily, mdd),
 		Symbols: []string{cfg.Spec.Code},
+		Rolls:   e.rolls,
 	}, nil
 }
 
@@ -351,6 +423,9 @@ func (e *engine) handleTick(t Tick, k int) {
 			}
 		}
 	}
+	// 换月：在更新到新合约行情之前，先用旧合约最后一笔行情处理旧持仓与挂单。
+	// 这样旧仓不会被新合约的价格撮合，也不会把基差跳空算成盈亏。
+	rollPlan := e.closeForRoll(k, t)
 	e.cur = k
 	e.curTs = int64(t.Ts)
 	e.curPx = t.Last
@@ -367,6 +442,9 @@ func (e *engine) handleTick(t Tick, k int) {
 	}
 	e.tickUse = bookUse{}
 	e.tickSeq++
+	if rollPlan != nil {
+		e.reopenRollLots(k, t, rollPlan)
+	}
 	// 先撮合，再判出场。**不能**因为本笔有开仓成交就跳过整段出场判定——
 	// 那样已有的其它笔会漏掉止损/止盈。刚建仓的那一笔由 lot.born 单独排除。
 	e.execOrders(k, t)
@@ -648,8 +726,14 @@ func (e *engine) usedMargin(px float64) float64 {
 	if px <= 0 {
 		return 0
 	}
-	total := e.book.lots(1) + e.book.lots(-1)
-	return e.spec.MarginPerLot(px) * total
+	var total float64
+	for _, dir := range []int{1, -1} {
+		s := e.book.slice(dir)
+		for _, l := range *s {
+			total += e.specFor(l.contract).MarginPerLot(px) * l.lots
+		}
+	}
+	return total
 }
 
 // doEnter 建一笔新仓，加进账簿。允许多笔共存（加仓、锁仓），
@@ -682,7 +766,7 @@ func (e *engine) doEnter(k int, px float64, dir Dir, stop, target, lots float64)
 		id:  e.nextLotID,
 		dir: int(dir), lots: lots, entryPx: px, entryTs: e.nowTs(k), born: e.tickSeq,
 		stop: stop, target: target, risk: risk, feeOpen: fee,
-		openedDay: e.dayOf(k),
+		openedDay: e.dayOf(k), contract: e.contract,
 	})
 	e.refreshPos()
 	return true
@@ -1073,7 +1157,7 @@ func (e *engine) partLots(dir int, frac float64) float64 {
 //
 // 开仓费按手数比例分摊到这一腿，使 Trade.Fees = 这笔交易的完整成本。
 func (e *engine) bookTrade(k int, t Tick, l lot, px float64, reason ExitReason) {
-	legFee := e.fee(px, l.lots, false, e.dayOf(k) == l.openedDay)
+	legFee := e.feeFor(l.contract, px, l.lots, false, e.dayOf(k) == l.openedDay)
 	e.cash += (px-l.entryPx)*float64(l.dir)*l.lots - legFee
 	e.fees += legFee
 	e.seq++
@@ -1086,6 +1170,7 @@ func (e *engine) bookTrade(k int, t Tick, l lot, px float64, reason ExitReason) 
 		EntryTs: l.entryTs, ExitTs: e.nowTs(k),
 		OpenID:  l.id,
 		EntryPx: l.entryPx, ExitPx: px, Lots: l.lots,
+		Contract: l.contract, ExitContract: l.contract,
 		StopPx: l.stop, Risk: l.risk, R: r, Fees: legFee + l.feeOpen, Reason: reason,
 	})
 }
@@ -1099,7 +1184,11 @@ func (e *engine) refreshPos() { e.pos = e.book.pos() }
 // 早期实现只有一个 isCloseToday，开仓走 else 分支用了 FeeClose——
 // FeeOpen 与 FeeClose 不同的品种（如某些按月份分化的费率）开仓成本会错。
 func (e *engine) fee(px, lots float64, isOpen, isCloseToday bool) float64 {
-	s := e.spec
+	return e.feeFor(e.contract, px, lots, isOpen, isCloseToday)
+}
+
+func (e *engine) feeFor(contract string, px, lots float64, isOpen, isCloseToday bool) float64 {
+	s := e.specFor(contract)
 	// ★ 0 表示**免费**，不是「未配置」。三个费率字段必须全部填写。
 	// 之前写成 `if FeeToday > 0` 回落 FeeClose，把「平今免费」的品种（bu/fu）
 	// 按平昨费率多收了钱——而日内策略几乎全是平今，偏差直接进结论。

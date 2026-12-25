@@ -47,6 +47,11 @@ func (c *ctxImpl) History(n int) []Bar {
 	}
 	out := make([]Bar, hi-lo+1)
 	copy(out, c.e.cfg.Bars[lo:hi+1])
+	if c.e.adjust != nil {
+		for i := range out {
+			c.e.adjust.apply(&out[i], c.e.cfg.RollSchedule)
+		}
+	}
 	return out
 }
 
@@ -59,6 +64,9 @@ func (c *ctxImpl) Now() int64 {
 
 // Symbol 单品种回测里恒为 Spec.Code。
 func (c *ctxImpl) Symbol() string { return c.e.spec.Code }
+
+// Contract 当前正在交易的真实合约（换月回测里随换月切换；无映射时为空或配置值）。
+func (c *ctxImpl) Contract() string { return c.e.contract }
 
 // Symbols 单品种回测的品种全集只有当前品种。
 func (c *ctxImpl) Symbols() []string { return []string{c.e.spec.Code} }

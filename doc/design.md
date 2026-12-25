@@ -72,7 +72,11 @@ type Context interface {
 回测数据只有一条来源：**TDengine `ctp` 库的 `market` 超级表**，即
 ctpmonitor（`github.com/ztrade/ctpmonitor`）采集入库的 CTP 行情快照。
 子表命名 `t_<code>_____<16位hex>`（如 AP 主连 `t_ap_____7f716a7fa417a2e9`），
-`TDFeed` 构造时自动解析。
+`TDFeed` 构造时自动解析。启用换月表（`NewTDFeedWithRoll`）时不再读主连子表，
+而是按换月表分段解析真实合约子表 `t_<contract>_<16位hex>`（如 `t_ap701_...`），
+给 `Tick/Bar` 打 `Contract` 并按 `Spec.Effective(contract)` 换算乘数；bar 缓存
+文件名附换月表 hash、格式 v5 保留 `Contract`。换月映射由 `-roll-sync` 从逐合约
+日度 OI/成交量生成并冻结成本地 JSON，回测只读本地文件。
 
 bar **不是**外部表，而是从同一批 tick 现合成。这样 bar 与撮合用到的 tick
 出自同一批原始数据，回测结果里不会混入两个数据源的差异。
@@ -441,8 +445,13 @@ bt -dump-spec > specs/specs.json             # 导出内置表作为模板
 
 ## 8. 已知局限（不要当成已解决）
 
-1. **主力连续 tick**：换月处的跳空**没有剔除**。后果：换月附近的分型与 ATR 可能被
-   假跳空污染。修法是把逐合约 tick 灌进来（数据源已支持按合约建表，缺的是主力映射）。
+1. **主连换月已支持显式换月表**：用 `-roll-file/-roll-dir` 读取本地 JSON 换月表后，
+   `TDFeed` 按换月表读取逐合约子表并打 `Contract`，引擎在换月时按 `flat`（默认，
+   旧合约最后一笔行情平仓）或 `transfer`（旧平新开、两边计成本）处理，策略历史可
+   选 `diff/ratio` 复权；换月表 hash 进入报告、Tag 与 bar 缓存 key。不传换月表时
+   仍按旧主连序列跑，跳空未处理（兼容旧行为）。换月表通过 `-roll-sync` 显式生成
+   并冻结到本地：配 `-roll-url` 时优先调用 ctpmonitor `GET /rolls`（失败回退），
+   否则从 TDengine 逐合约 OI/成交量推导；覆盖不足会直接报错。
 2. **组合级规则仍由策略负责**：`RunPortfolio` 已实现共享资金池与跨品种保证金占用，
    但「同链只能留一仓」「同时最多持有 N 个品种」「按组合波动定手数」这类规则
    没有内置，策略要用 `PositionOf` / `Equity` 自己判断。

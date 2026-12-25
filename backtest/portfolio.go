@@ -25,6 +25,11 @@ type SymbolConfig struct {
 	// Contract 同 Config.Contract：给定时启用该品种 Spec.Rules 的
 	// 按合约/月份覆盖，仅影响费率/保证金，不改变价格序列。
 	Contract string
+	// RollSchedule 该品种的换月表（nil 时保持旧行为）。
+	RollSchedule *RollSchedule
+	// RollMode/AdjustMode 未填时继承 PortfolioConfig 的同名字段。
+	RollMode   RollMode
+	AdjustMode AdjustMode
 	// TickSize 可选最小变动价位（每手名义价口径）。
 	TickSize float64
 }
@@ -51,6 +56,10 @@ type PortfolioConfig struct {
 	To         int64
 	Verbose    bool
 	Tag        string
+	// RollMode/AdjustMode 是组合内各品种的默认换月/复权口径；
+	// SymbolConfig 自己给出时优先用品种级配置。
+	RollMode   RollMode
+	AdjustMode AdjustMode
 }
 
 // RunPortfolio 跑一次**组合回测**：一个账户、一份策略实例，同时推进多个品种。
@@ -103,6 +112,43 @@ func RunPortfolio(s Strategy, cfg PortfolioConfig) (*Result, error) {
 		if err := syms[i].Spec.Validate(); err != nil {
 			return nil, fmt.Errorf("moon: %w", err)
 		}
+		if syms[i].RollSchedule != nil {
+			if err := syms[i].RollSchedule.Validate(); err != nil {
+				return nil, err
+			}
+			if !strings.EqualFold(syms[i].RollSchedule.Symbol, syms[i].Spec.Code) {
+				return nil, fmt.Errorf("moon: 换月表品种 %q 与 Spec.Code %q 不一致",
+					syms[i].RollSchedule.Symbol, syms[i].Spec.Code)
+			}
+		}
+		if syms[i].RollMode == "" {
+			syms[i].RollMode = cfg.RollMode
+		}
+		if syms[i].AdjustMode == "" {
+			syms[i].AdjustMode = cfg.AdjustMode
+		}
+		if syms[i].RollSchedule != nil {
+			if syms[i].RollMode == "" {
+				syms[i].RollMode = RollFlat
+			}
+			if syms[i].RollMode == RollNone {
+				syms[i].RollSchedule = nil
+			}
+		} else if syms[i].RollMode != "" && syms[i].RollMode != RollNone {
+			return nil, fmt.Errorf("moon: %s 启用换月模式 %q 但未提供 RollSchedule", syms[i].Spec.Code, syms[i].RollMode)
+		}
+		if syms[i].RollSchedule != nil && syms[i].AdjustMode == "" {
+			syms[i].AdjustMode = AdjustDiff
+		}
+		if syms[i].AdjustMode == "" {
+			syms[i].AdjustMode = AdjustNone
+		}
+		if syms[i].RollMode != "" && syms[i].RollMode != RollNone && syms[i].RollMode != RollFlat && syms[i].RollMode != RollTransfer {
+			return nil, fmt.Errorf("moon: %s 未知换月模式 %q", syms[i].Spec.Code, syms[i].RollMode)
+		}
+		if syms[i].AdjustMode != AdjustNone && syms[i].AdjustMode != AdjustDiff && syms[i].AdjustMode != AdjustRatio {
+			return nil, fmt.Errorf("moon: %s 未知复权口径 %q", syms[i].Spec.Code, syms[i].AdjustMode)
+		}
 	}
 	sort.Slice(syms, func(i, j int) bool { return syms[i].Spec.Code < syms[j].Spec.Code })
 	for i := 1; i < len(syms); i++ {
@@ -111,6 +157,14 @@ func RunPortfolio(s Strategy, cfg PortfolioConfig) (*Result, error) {
 		}
 	}
 	cfg.Symbols = syms
+	for i := range syms {
+		sc := &syms[i]
+		if sc.RollSchedule != nil {
+			if err := checkRollCoverage(sc.RollSchedule, cfg.From, cfg.To, sc.Bars, cfg.BarSeconds); err != nil {
+				return nil, fmt.Errorf("%s: %w", sc.Spec.Code, err)
+			}
+		}
+	}
 
 	pe := &portfolioEngine{
 		cfg:   cfg,
@@ -126,15 +180,36 @@ func RunPortfolio(s Strategy, cfg PortfolioConfig) (*Result, error) {
 	codes := make([]string, 0, len(cfg.Symbols))
 	for i := range cfg.Symbols {
 		sc := &cfg.Symbols[i]
-		ps := &pSym{
-			code:     sc.Spec.Code,
-			spec:     sc.Spec.Effective(sc.Contract),
-			bars:     sc.Bars,
-			feed:     sc.Feed,
-			tickSize: sc.TickSize,
-			k:        -1,
-			closedK:  -1,
+		contract := sc.Contract
+		if sc.RollSchedule != nil {
+			startTs := sc.Bars[0].Start
+			if cfg.From > 0 {
+				startTs = cfg.From
+			}
+			c, err := sc.RollSchedule.ContractAt(startTs)
+			if err != nil {
+				return nil, fmt.Errorf("moon: %s 换月表无法确定起点合约: %w", sc.Spec.Code, err)
+			}
+			contract = c
 		}
+		ps := &pSym{
+			code:            sc.Spec.Code,
+			spec:            sc.Spec.Effective(contract),
+			baseSpec:        sc.Spec,
+			defaultContract: sc.Contract,
+			contract:        contract,
+			rollMode:        sc.RollMode,
+			adjustMode:      sc.AdjustMode,
+			bars:            sc.Bars,
+			feed:            sc.Feed,
+			tickSize:        sc.TickSize,
+			k:               -1,
+			closedK:         -1,
+		}
+		if sc.RollSchedule != nil {
+			ps.roll = sc.RollSchedule
+		}
+		ps.adjust = newRollAdjust(sc.AdjustMode, contract)
 		pe.syms = append(pe.syms, ps)
 		pe.index[ps.code] = ps
 		codes = append(codes, ps.code)
@@ -212,11 +287,18 @@ type pEvent struct {
 
 // pSym 组合回测中一个品种的全部状态：行情游标、持仓簿、委托队列与规格。
 type pSym struct {
-	code     string
-	spec     Spec
-	bars     []Bar
-	feed     TickFeed
-	tickSize float64
+	code            string
+	spec            Spec // 当前合约生效规格
+	baseSpec        Spec
+	defaultContract string
+	contract        string
+	rollMode        RollMode
+	adjustMode      AdjustMode
+	roll            *RollSchedule
+	adjust          *rollAdjust
+	bars            []Bar
+	feed            TickFeed
+	tickSize        float64
 
 	// k 当前 bar（-1 未开始，len(Bars) 表示尾段）；barClosed 表示第 k 根
 	// 的收盘事件已经生成；closedK 是截至当前事件时刻最后一根**已收盘** bar。
@@ -270,6 +352,7 @@ type portfolioEngine struct {
 	nextLotID int64
 	nextOrdID int64
 	fatal     error
+	rolls     []RollRecord
 
 	curTs int64
 	// axisDay 组合级**单调递增**的日轴，只用于按交易日切分权益/日收益。
@@ -409,6 +492,9 @@ func (pe *portfolioEngine) handleTick(s *pSym, ev *pEvent) {
 	// 组合日轴的跨日采样必须在更新本笔价格之前：上一交易日的最后权益
 	// 按**上一笔行情**估值。
 	pe.advanceAxisDay(d, t.Ts)
+	// 换月在更新到新合约行情前完成：旧仓按旧合约最后一笔行情平掉。
+	plan := pe.closeForRoll(s, ev.barK, t)
+	s.day = d // closeForRoll 可能临时切回旧交易日，这里恢复本笔行情所属日
 	pe.curTs = int64(t.Ts)
 	s.curPx = t.Last
 	if !ev.gap {
@@ -416,6 +502,9 @@ func (pe *portfolioEngine) handleTick(s *pSym, ev *pEvent) {
 	}
 	s.tickUse = bookUse{}
 	s.tickSeq++
+	if plan != nil {
+		pe.reopenRollLots(s, ev.barK, t, plan)
+	}
 	pe.execOrders(s, t)
 	pe.checkExitTick(s, t)
 	pe.str.OnTick(&portfolioCtx{
@@ -719,7 +808,12 @@ func (pe *portfolioEngine) usedMarginFor(cur *pSym, px float64) float64 {
 		if q <= 0 {
 			continue
 		}
-		total += s.spec.MarginPerLot(q) * (s.book.lots(1) + s.book.lots(-1))
+		for _, dir := range []int{1, -1} {
+			sl := s.book.slice(dir)
+			for _, l := range *sl {
+				total += s.specFor(l.contract).MarginPerLot(q) * l.lots
+			}
+		}
 	}
 	return total
 }
@@ -783,7 +877,7 @@ func (pe *portfolioEngine) doEnter(s *pSym, px float64, dir Dir, stop, target, l
 		id:  pe.nextLotID,
 		dir: int(dir), lots: lots, entryPx: px, entryTs: pe.nowTs(s),
 		born: s.tickSeq, stop: stop, target: target, risk: risk,
-		feeOpen: fee, openedDay: pe.dayNow(s),
+		feeOpen: fee, openedDay: pe.dayNow(s), contract: s.contract,
 	})
 	s.refreshPos()
 	return true
@@ -1036,7 +1130,7 @@ func (pe *portfolioEngine) partLots(s *pSym, dir int, frac float64) float64 {
 }
 
 func (pe *portfolioEngine) bookTrade(s *pSym, t Tick, l lot, px float64, reason ExitReason) {
-	legFee := pe.fee(s.spec, px, l.lots, false, pe.dayNow(s) == l.openedDay)
+	legFee := pe.fee(s.specFor(l.contract), px, l.lots, false, pe.dayNow(s) == l.openedDay)
 	pe.cash += (px-l.entryPx)*float64(l.dir)*l.lots - legFee
 	pe.fees += legFee
 	pe.seq++
@@ -1049,6 +1143,7 @@ func (pe *portfolioEngine) bookTrade(s *pSym, t Tick, l lot, px float64, reason 
 		EntryTs: l.entryTs, ExitTs: pe.nowTs(s),
 		OpenID:  l.id,
 		EntryPx: l.entryPx, ExitPx: px, Lots: l.lots,
+		Contract: l.contract, ExitContract: l.contract,
 		StopPx: l.stop, Risk: l.risk, R: r, Fees: legFee + l.feeOpen, Reason: reason,
 	})
 }
@@ -1139,7 +1234,7 @@ func (pe *portfolioEngine) result() *Result {
 		Trades: pe.trades, Equity: equity, EquityTs: eqTs, InitEquity: pe.cfg.InitEquity,
 		EndEquity: pe.markEquity(), Fees: pe.fees, Bars: bars,
 		Rejected: pe.rejected, MaxDD: mdd, Risk: CalcRisk(daily, mdd),
-		Warnings: pe.warns, Symbols: pe.codes,
+		Warnings: pe.warns, Symbols: pe.codes, Rolls: pe.rolls,
 	}
 }
 

@@ -98,6 +98,8 @@ type Context interface {
 ### 委托与成交时序
 
 - 所有下单都进 FIFO 委托队列，`Context` 只负责提交，不立即成交。
+- 可选扩展：`TickSizer`（`TickSize()`）；换月回测可用 `ContractContext` 的
+  `Contract()` 取当前真实合约，策略按需 type-assert。
 - 每个 tick：`execOrders`（撮合挂单）→ 止损/止盈/强平 → `OnTick`。
 - bar 收盘：采样权益 → `OnBar`。
 - 所以 `OnTick` 下的单在**下一个 tick**成交；`OnBar` 下的单在**下一根 bar 的第一条
@@ -199,6 +201,9 @@ type Config struct {
 	Verbose      bool
 	Tag          string
 	Contract     string
+	RollSchedule *RollSchedule // 本地换月表；nil = 旧主连行为
+	RollMode     RollMode      // flat(默认) / transfer / none
+	AdjustMode   AdjustMode    // History 复权：diff(默认) / ratio / none
 }
 ```
 
@@ -214,6 +219,8 @@ type Config struct {
 - `From/To` 给出回测区间起止（unix 秒），用于把首根 bar 之前、bar 之间、
   末根 bar 之后的空窗行情也喂进撮合与 `OnTick`。0 表示不额外消费。
 - `Contract` 非空时启用 `Spec.Rules` 的按合约/月份覆盖。
+- `RollSchedule` 非空时按换月表逐合约取数/计费；`TDFeed` 的 `Tick/Bar` 带 `Contract`，
+  `Result.Rolls` 记录每次换月。换月模式与复权口径见根 README「换月回测（主连）」。
 - `Tag` 写进每笔 `Trade`，多臂合并统计必须不同。
 
 组合回测用 `PortfolioConfig`：账户与风险参数全组合共享，数据入口换成
@@ -221,10 +228,13 @@ type Config struct {
 
 ```go
 type SymbolConfig struct {
-	Spec     Spec
-	Bars     []Bar
-	Feed     TickFeed
-	Contract string
+	Spec         Spec
+	Bars         []Bar
+	Feed         TickFeed
+	Contract     string
+	RollSchedule *RollSchedule // nil = 该品种仍按旧主连行为
+	RollMode     RollMode      // 空时继承 PortfolioConfig
+	AdjustMode   AdjustMode    // 空时继承 PortfolioConfig
 }
 
 type PortfolioConfig struct {
@@ -240,6 +250,8 @@ type PortfolioConfig struct {
 	From, To     int64
 	Verbose      bool
 	Tag          string
+	RollMode     RollMode   // 组合内各品种默认换月模式
+	AdjustMode   AdjustMode // 组合内各品种默认复权口径
 }
 ```
 
@@ -259,7 +271,8 @@ type Result struct {
 	MaxDD      float64
 	Risk       RiskStats
 	Warnings   []string
-	Symbols    []string // 本次回测品种（单品种为 []string{Spec.Code}）
+	Symbols    []string      // 本次回测品种（单品种为 []string{Spec.Code}）
+	Rolls      []RollRecord  // 实际触发的换月记录（旧/新合约、时间、价格、手数、费用）
 }
 ```
 
@@ -332,6 +345,11 @@ type TickFeed interface {
   symbol 小写；自动解析 `ctp` 库中 `t_<code>_____<16位hex>` 主连子表。
 - `(*TDFeed).Ticks(from, to)`：实现 `TickFeed`，按天缓存。
 - `(*TDFeed).BarsFromTicks(from, to, period)`：分段拉 tick 合成 bar。
+- `FetchRollScheduleFromCtpMonitor(baseURL, symbol, from, to, RollGenOptions)`：
+  调用 ctpmonitor `GET /rolls`（兼容 `switchTs` 字符串/数字）并转换为本地换月表。
+- `NewTDFeedWithRoll(baseURL, user, pass, symbol, mult, schedule, multFor)`：
+  按换月表读取逐合约子表并给 `Tick.Contract` 打标；`multFor(contract)` 解析各合约乘数。
+  换月模式下 bar 带 `Contract`，缓存文件名附换月表短 hash，缓存格式 v5 保留 `Contract`。
 - `(*TDFeed).BarsCached(cacheDir, symbol, from, to, period)`：先查本地缓存，
   未命中再合成并写回；period 同样是**秒**。返回 `(bars, fromCache, err)`。
 - `(*TDFeed).Reset()`：清空已加载的日缓存。批量合成后调用可释放区间末尾的

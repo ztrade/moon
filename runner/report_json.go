@@ -49,6 +49,12 @@ type Report struct {
 
 	Fees float64  `json:"-"`
 	Warn []string `json:"warnings,omitempty"`
+
+	// 换月回测新增字段（未启用换月时省略，保持旧报告形状）。
+	RollMode      string            `json:"roll_mode,omitempty"`
+	RollAdjust    string            `json:"roll_adjust,omitempty"`
+	RollSchedules map[string]string `json:"roll_schedule_hash,omitempty"` // symbol -> 换月表 hash
+	Rolls         []moon.RollRecord `json:"rolls,omitempty"`
 }
 
 // SymbolOut 分品种拆解。R 按回合聚合（与总报告同口径）；
@@ -163,6 +169,17 @@ func buildReport(o *opts, symbols []string, portfolio bool, res *moon.Result) Re
 		Exits: cnt,
 		Fees:  res.Fees,
 		Warn:  res.Warnings,
+	}
+	if len(o.rollSchedules) > 0 && o.rollMode != moon.RollNone {
+		rep.RollMode = string(o.rollMode)
+		rep.RollAdjust = string(o.rollAdjust)
+		rep.RollSchedules = map[string]string{}
+		for sym, rs := range o.rollSchedules {
+			rep.RollSchedules[sym] = rs.Hash()
+		}
+	}
+	if len(res.Rolls) > 0 {
+		rep.Rolls = append([]moon.RollRecord(nil), res.Rolls...)
 	}
 	if portfolio {
 		rep.Symbols = append([]string(nil), symbols...)

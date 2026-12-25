@@ -48,6 +48,10 @@ type opts struct {
 	specFile                         string
 	feeds                            map[string]*moon.TDFeed
 	startTs, endTs                   int64
+	rollFile, rollDir, rollRule      string
+	rollMode                         moon.RollMode
+	rollAdjust                       moon.AdjustMode
+	rollSchedules                    map[string]*moon.RollSchedule
 	// bars 按 (品种:乘数) 缓存，多臂扫描不重复读库。
 	// 键必须带乘数：-spec 的合约规则可以覆盖 Mult，不同合约的 bar 价格量纲不同，
 	// 只按品种键会拿错量纲的 bar 去撮合。
@@ -103,6 +107,9 @@ func resolveTag(explicit, strategy string, p moon.Params, o *opts, symbol string
 		o.specFile, eff.Mult, eff.MarginRate,
 		eff.FeeOpen, eff.FeeClose, eff.FeeToday, eff.FeeByMoney,
 		eff.NightEnd, eff.DayEnd, len(spec.Rules))
+	if rs := o.rollSchedule(symbol); rs != nil {
+		fmt.Fprintf(h, "|roll=%s|rollMode=%s|rollAdjust=%s", rs.Hash(), o.rollMode, o.rollAdjust)
+	}
 	return fmt.Sprintf("%s:%016x", strategy, h.Sum64())
 }
 
@@ -131,38 +138,49 @@ func resolvePortfolioTag(explicit, strategy string, p moon.Params, o *opts, syms
 			sc.Spec.Code, eff.Mult, eff.MarginRate,
 			eff.FeeOpen, eff.FeeClose, eff.FeeToday, eff.FeeByMoney,
 			eff.NightEnd, eff.DayEnd, sc.Contract)
+		if rs := o.rollSchedule(sc.Spec.Code); rs != nil {
+			fmt.Fprintf(h, ";roll=%s;rollMode=%s;rollAdjust=%s", rs.Hash(), o.rollMode, o.rollAdjust)
+		}
 	}
 	return fmt.Sprintf("%s:%016x", strategy, h.Sum64())
 }
 
 func Main() {
 	var (
-		symbol     = flag.String("symbol", "", "单品种代码（详细报告）")
-		symbolsS   = flag.String("symbols", "", "组合回测（逗号分隔，如 ap,eb,pp；单个品种也走组合路径；共享账户）；与 -symbol 二选一")
-		stratN     = flag.String("strategy", "", "策略名（-list 查看）")
-		paramS     = flag.String("param", "{}", "策略参数 JSON")
-		startS     = flag.String("start", "2023-01-01", "开始日期")
-		endS       = flag.String("end", "2026-11-01", "结束日期（不含当日）")
-		equity     = flag.Float64("equity", 100000, "初始权益")
-		risk       = flag.Float64("risk", 1000, "单笔风险预算（元），用于定手数")
-		maxLots    = flag.Float64("maxlots", 0, "手数上限，0=不限")
-		marginCap  = flag.Float64("margin-cap", 40, "保证金占用上限（占权益%）")
-		tag        = flag.String("tag", "", "标签：多臂合并统计时区分不同臂。空=自动用「策略名+参数指纹」")
-		flatBef    = flag.Int("flat-before", 30, "时段结束前多少分钟强制平仓")
-		tf         = flag.Int("tf", 30, "合成周期（分钟，1=1m）")
-		feeMult    = flag.Float64("fee-mult", 1, "费率倍数（把滑点并进成本）")
-		outCSV     = flag.String("out", "", "逐笔 CSV 输出路径")
-		jsonOut    = flag.Bool("json", false, "结果以 JSON 打到 stdout（替代文本报告）")
-		reportJSON = flag.String("report-json", "", "结果另存为 JSON 文件（文本报告照常打印）")
-		verbose    = flag.Bool("verbose", false, "打印策略日志")
-		tdURL      = flag.String("td-url", "ws://127.0.0.1:6041", "TDengine WebSocket 地址（taosWS，tick 模式用）")
-		tdUser     = flag.String("td-user", "root", "TDengine 用户名")
-		tdPass     = flag.String("td-pass", "taosdata", "TDengine 密码")
-		cacheDir   = flag.String("cache", defaultCacheDir(), "合成 bar 的本地缓存目录（空=不缓存）")
-		contractS  = flag.String("contract", "", "具体合约（如 fu2607）；给了才启用按合约/月份分化的费率与保证金")
-		specFile   = flag.String("spec", "", "品种参数 JSON（乘数/保证金/手续费），覆盖内置表")
-		dumpSpec   = flag.Bool("dump-spec", false, "把当前已注册的品种参数以 JSON 打到 stdout，用于生成配置文件")
-		list       = flag.Bool("list", false, "列出已注册策略")
+		symbol      = flag.String("symbol", "", "单品种代码（详细报告）")
+		symbolsS    = flag.String("symbols", "", "组合回测（逗号分隔，如 ap,eb,pp；单个品种也走组合路径；共享账户）；与 -symbol 二选一")
+		stratN      = flag.String("strategy", "", "策略名（-list 查看）")
+		paramS      = flag.String("param", "{}", "策略参数 JSON")
+		startS      = flag.String("start", "2023-01-01", "开始日期")
+		endS        = flag.String("end", "2026-11-01", "结束日期（不含当日）")
+		equity      = flag.Float64("equity", 100000, "初始权益")
+		risk        = flag.Float64("risk", 1000, "单笔风险预算（元），用于定手数")
+		maxLots     = flag.Float64("maxlots", 0, "手数上限，0=不限")
+		marginCap   = flag.Float64("margin-cap", 40, "保证金占用上限（占权益%）")
+		tag         = flag.String("tag", "", "标签：多臂合并统计时区分不同臂。空=自动用「策略名+参数指纹」")
+		flatBef     = flag.Int("flat-before", 30, "时段结束前多少分钟强制平仓")
+		tf          = flag.Int("tf", 30, "合成周期（分钟，1=1m）")
+		feeMult     = flag.Float64("fee-mult", 1, "费率倍数（把滑点并进成本）")
+		outCSV      = flag.String("out", "", "逐笔 CSV 输出路径")
+		jsonOut     = flag.Bool("json", false, "结果以 JSON 打到 stdout（替代文本报告）")
+		reportJSON  = flag.String("report-json", "", "结果另存为 JSON 文件（文本报告照常打印）")
+		verbose     = flag.Bool("verbose", false, "打印策略日志")
+		tdURL       = flag.String("td-url", "ws://127.0.0.1:6041", "TDengine WebSocket 地址（taosWS，tick 模式用）")
+		tdUser      = flag.String("td-user", "root", "TDengine 用户名")
+		tdPass      = flag.String("td-pass", "taosdata", "TDengine 密码")
+		cacheDir    = flag.String("cache", defaultCacheDir(), "合成 bar 的本地缓存目录（空=不缓存）")
+		contractS   = flag.String("contract", "", "具体合约（如 fu2607）；给了才启用按合约/月份分化的费率与保证金")
+		rollFile    = flag.String("roll-file", "", "单品种换月表 JSON（本地文件；不在回测时联网）")
+		rollDir     = flag.String("roll-dir", "", "换月表目录：按 <symbol>.json 读取（组合回测用）")
+		rollModeS   = flag.String("roll-mode", "", "换月处理：flat(默认)/transfer/none")
+		rollAdjustS = flag.String("roll-adjust", "", "历史连续复权口径：diff(默认)/ratio/none")
+		rollRule    = flag.String("roll-rule", "oi_lead_2d", "TDengine 推导换月表的规则：oi_lead_2d / volume_lead_2d 等")
+		rollURL     = flag.String("roll-url", "", "ctpmonitor HTTP 地址（如 http://127.0.0.1:8000）；用于 -roll-sync 调用 /rolls")
+		rollSource  = flag.String("roll-source", "auto", "roll-sync 数据源：auto(有 roll-url 优先 ctpmonitor，失败回退 TDengine) / ctpmonitor / tdengine")
+		rollSync    = flag.Bool("roll-sync", false, "从 ctpmonitor/TDengine 生成/刷新换月表 JSON 后退出")
+		specFile    = flag.String("spec", "", "品种参数 JSON（乘数/保证金/手续费），覆盖内置表")
+		dumpSpec    = flag.Bool("dump-spec", false, "把当前已注册的品种参数以 JSON 打到 stdout，用于生成配置文件")
+		list        = flag.Bool("list", false, "列出已注册策略")
 	)
 	flag.Parse()
 
@@ -177,9 +195,6 @@ func Main() {
 		}
 		fmt.Println(string(b))
 		return
-	}
-	if *stratN == "" {
-		fatalf("必须给 -strategy（-list 查看）")
 	}
 	if *symbol != "" && *symbolsS != "" {
 		fatalf("-symbol 与 -symbols 只能给一个")
@@ -196,13 +211,45 @@ func Main() {
 		}
 		symbols = []string{strings.ToLower(strings.TrimSpace(*symbol))}
 	}
+	if *rollSync {
+		if err := runRollSync(symbols, *tdURL, *tdUser, *tdPass, *rollFile, *rollDir, *rollRule, *startS, *endS, *rollURL, *rollSource); err != nil {
+			fatalf("%v", err)
+		}
+		return
+	}
+	if *stratN == "" {
+		fatalf("必须给 -strategy（-list 查看）")
+	}
 
+	rollMode := moon.RollNone
+	if *rollModeS != "" {
+		m, err := moon.ParseRollMode(*rollModeS)
+		if err != nil {
+			fatalf("%v", err)
+		}
+		rollMode = m
+	} else if *rollFile != "" || *rollDir != "" {
+		rollMode = moon.RollFlat
+	}
+	rollAdjust := moon.AdjustNone
+	if *rollAdjustS != "" {
+		a, err := moon.ParseAdjustMode(*rollAdjustS)
+		if err != nil {
+			fatalf("%v", err)
+		}
+		rollAdjust = a
+	} else if *rollFile != "" || *rollDir != "" {
+		rollAdjust = moon.AdjustDiff
+	}
 	o := &opts{strategy: *stratN, paramS: *paramS, startS: *startS, endS: *endS,
 		equity: *equity, risk: *risk, maxLots: *maxLots, marginCap: *marginCap, tag: *tag,
 		flatBefore: *flatBef, tf: *tf, feeMult: *feeMult,
 		verbose: *verbose, bars: map[string][]moon.Bar{}, barCache: map[string]bool{},
 		tdURL: *tdURL, tdUser: *tdUser, tdPass: *tdPass,
-		cacheDir: *cacheDir, specFile: *specFile, contract: *contractS, feeds: map[string]*moon.TDFeed{}}
+		cacheDir: *cacheDir, specFile: *specFile, contract: *contractS, feeds: map[string]*moon.TDFeed{},
+		rollFile: *rollFile, rollDir: *rollDir, rollRule: *rollRule,
+		rollMode: rollMode, rollAdjust: rollAdjust,
+		rollSchedules: map[string]*moon.RollSchedule{}}
 	if o.specFile != "" {
 		codes, err := moon.LoadSpecFile(o.specFile)
 		if err != nil {
@@ -219,7 +266,13 @@ func Main() {
 		fatalf("end: %v", err)
 	}
 
-	if len(symbols) > 1 && o.contract != "" {
+	if err := o.loadRollSchedules(symbols); err != nil {
+		fatalf("%v", err)
+	}
+	if rollMode != moon.RollNone && o.contract != "" {
+		fmt.Fprintf(os.Stderr, "注意：启用换月表后忽略 -contract %s（费率按换月表里的真实合约生效）\n", o.contract)
+	}
+	if len(symbols) > 1 && o.contract != "" && rollMode == moon.RollNone {
 		fmt.Fprintf(os.Stderr, "注意：-contract %s 会作用到组合里所有品种，只有代码匹配的规则会命中\n", o.contract)
 	}
 
@@ -281,24 +334,80 @@ func parseSymbols(s string) []string {
 	return out
 }
 
-// feed 按品种返回并缓存 TDengine tick 源，供「tick 合成 bar」与「tick 撮合」共用同一个实例。
-// feed 按 (品种, 乘数) 缓存数据源。
-//
-// ★ 乘数必须取 Effective(contract) 的值：-spec 的合约规则可以覆盖 Mult，
-// 而 TDFeed 用它把 CTP 的每吨报价换算成每手名义价。用基础 spec 的乘数会让
-// tick/bar 的价格量纲与引擎算 PnL、止损距离、手数时用的量纲不一致。
-// 不同合约乘数不同，所以缓存键必须带上乘数，不能只按品种。
-func (o *opts) feed(symbol string, eff moon.Spec) (*moon.TDFeed, error) {
-	key := fmt.Sprintf("%s:%g", symbol, eff.Mult)
+// rollSchedule 返回该品种启用的换月表；roll-mode=none 时视为未启用。
+func (o *opts) rollSchedule(symbol string) *moon.RollSchedule {
+	if o.rollMode == moon.RollNone || o.rollSchedules == nil {
+		return nil
+	}
+	return o.rollSchedules[strings.ToLower(strings.TrimSpace(symbol))]
+}
+
+// feedFor 按品种返回并缓存 TDengine tick 源，供「tick 合成 bar」与「tick 撮合」共用同一个实例。
+// 换月模式下传原始 spec（含 Rules），每个真实合约的乘数由 spec.Effective(contract) 解析；
+// 普通模式仍按 Effective(contract) 折叠后的乘数。
+func (o *opts) feedFor(symbol string, baseSpec moon.Spec) (*moon.TDFeed, error) {
+	symbol = strings.ToLower(strings.TrimSpace(symbol))
+	sched := o.rollSchedule(symbol)
+	spec := baseSpec
+	if sched == nil {
+		spec = baseSpec.Effective(o.contract)
+	}
+	key := fmt.Sprintf("%s:%g", symbol, spec.Mult)
+	if sched != nil {
+		key += ":" + sched.ID()
+	}
 	if f, ok := o.feeds[key]; ok {
 		return f, nil
 	}
-	f, err := moon.NewTDFeed(o.tdURL, o.tdUser, o.tdPass, strings.ToLower(symbol), eff.Mult)
+	var (
+		f   *moon.TDFeed
+		err error
+	)
+	if sched != nil {
+		base := baseSpec
+		f, err = moon.NewTDFeedWithRoll(o.tdURL, o.tdUser, o.tdPass, symbol, base.Mult, sched,
+			func(contract string) float64 { return base.Effective(contract).Mult })
+	} else {
+		f, err = moon.NewTDFeed(o.tdURL, o.tdUser, o.tdPass, symbol, spec.Mult)
+	}
 	if err != nil {
 		return nil, err
 	}
 	o.feeds[key] = f
 	return f, nil
+}
+
+// barsFor 取（或合成）一个品种的 bar。bar 按 (品种:乘数[:换月表ID]) 缓存。
+// 换月模式下 bar 带 Contract 字段，且缓存文件名带换月表 hash，换表自动失效。
+func (o *opts) barsFor(symbol string, baseSpec moon.Spec) ([]moon.Bar, error) {
+	symbol = strings.ToLower(strings.TrimSpace(symbol))
+	sched := o.rollSchedule(symbol)
+	eff := baseSpec
+	if sched == nil {
+		eff = baseSpec.Effective(o.contract)
+	}
+	barsKey := fmt.Sprintf("%s:%g", symbol, eff.Mult)
+	if sched != nil {
+		barsKey += ":" + sched.ID()
+	}
+	if bars, ok := o.bars[barsKey]; ok {
+		return bars, nil
+	}
+	fd, err := o.feedFor(symbol, baseSpec)
+	if err != nil {
+		return nil, fmt.Errorf("%s: tick 源不可用：%w", symbol, err)
+	}
+	raw, fromCache, err := fd.BarsCached(o.cacheDir, symbol, o.startTs, o.endTs, int64(o.tf)*60)
+	fd.Reset()
+	if err != nil {
+		return nil, fmt.Errorf("%s: tick 合成 bar 失败：%w", symbol, err)
+	}
+	o.barCache[symbol] = fromCache
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("%s: 区间内 tick 合成不出 bar", symbol)
+	}
+	o.bars[barsKey] = raw
+	return raw, nil
 }
 
 // newStrategy 解析参数、补齐默认值并初始化一份策略实例。
@@ -318,41 +427,6 @@ func (o *opts) newStrategy() (moon.Strategy, moon.Params, error) {
 	return strat, params, nil
 }
 
-// barsFor 取（或合成）一个品种的 bar。bar 按 (品种:乘数) 缓存，
-// 多臂扫描与组合回测不重复读库。
-//
-// ★ 合成 bar 与撮合必须用**同一个**生效规格（乘数一致）。
-// -spec 的规则可以按合约覆盖 Mult，TDFeed 用它把 CTP 的每吨报价换成
-// 每手名义价。若合成 bar 用覆盖后的乘数、撮合 tick 用基础乘数，
-// 两边的价格就相差一个乘数倍，入场价、止损距离、PnL 全错。
-func (o *opts) barsFor(symbol string, eff moon.Spec) ([]moon.Bar, error) {
-	symbol = strings.ToLower(strings.TrimSpace(symbol))
-	barsKey := fmt.Sprintf("%s:%g", symbol, eff.Mult)
-	if bars, ok := o.bars[barsKey]; ok {
-		return bars, nil
-	}
-	// 唯一数据来源：TDengine 里 ctpmonitor 采集的 tick，现合成 bar。
-	// bar 一律由 tick 现合成，与撮合共用同一批原始数据。
-	// 缓存键带乘数（见 opts.bars 注释）：同品种不同合约乘数不同时不能混用。
-	fd, err := o.feed(symbol, eff)
-	if err != nil {
-		return nil, fmt.Errorf("%s: tick 源不可用：%w", symbol, err)
-	}
-	raw, fromCache, err := fd.BarsCached(o.cacheDir, symbol, o.startTs, o.endTs, int64(o.tf)*60)
-	// 合成结束就释放日缓存：窗口里留的是区间末尾的 tick，而接下来会从区间
-	// 起点逐 bar 撮合；组合回测下每个品种十几天的 tick 会按品种数放大内存。
-	fd.Reset()
-	if err != nil {
-		return nil, fmt.Errorf("%s: tick 合成 bar 失败：%w", symbol, err)
-	}
-	o.barCache[symbol] = fromCache
-	if len(raw) == 0 {
-		return nil, fmt.Errorf("%s: 区间内 tick 合成不出 bar", symbol)
-	}
-	o.bars[barsKey] = raw
-	return raw, nil
-}
-
 // runOne 跑一个品种。bar 按品种缓存，多臂扫描时不必重复读库。
 func (o *opts) runOne(symbol string) (*moon.Result, error) {
 	spec, ok := moon.LookupSpec(symbol)
@@ -363,22 +437,28 @@ func (o *opts) runOne(symbol string) (*moon.Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	sched := o.rollSchedule(symbol)
 	eff := spec.Effective(o.contract)
-	bars, err := o.barsFor(symbol, eff)
+	bars, err := o.barsFor(symbol, spec)
 	if err != nil {
 		return nil, err
 	}
-	feed, err := o.feed(symbol, eff)
+	feed, err := o.feedFor(symbol, spec)
 	if err != nil {
 		return nil, fmt.Errorf("tick 源不可用：%w", err)
 	}
+	cfgSpec, cfgContract := eff, o.contract
+	if sched != nil {
+		cfgSpec, cfgContract = spec, ""
+	}
 	cfg := moon.Config{
-		Spec: eff, Bars: bars, Feed: feed, InitEquity: o.equity,
+		Spec: cfgSpec, Bars: bars, Feed: feed, InitEquity: o.equity,
 		RiskMoney: o.risk, MaxLots: o.maxLots, MarginCapPct: o.marginCap,
 		FeeMult: o.feeMult, FlatBefore: o.flatBefore,
 		TargetFrac: params.F("tpFrac"),
-		Verbose:    o.verbose, Tag: resolveTag(o.tag, o.strategy, params, o, symbol, eff),
-		Contract: o.contract,
+		Verbose:    o.verbose, Tag: resolveTag(o.tag, o.strategy, params, o, symbol, spec),
+		Contract:     cfgContract,
+		RollSchedule: sched, RollMode: o.rollMode, AdjustMode: o.rollAdjust,
 		// 区间起止：首根 bar 之前与末根 bar 窗口之后的行情也进入引擎，
 		// 结束强平按区间内最后一笔行情价成交，而不是较早的末根收盘。
 		From: o.startTs, To: o.endTs,
@@ -415,16 +495,24 @@ func (o *opts) runPortfolio(symbols []string) (*moon.Result, error) {
 			return nil, fmt.Errorf("未知品种 %q（内置：%v）", symbol, moon.BuiltinCodes())
 		}
 		eff := spec.Effective(o.contract)
-		feed, err := o.feed(symbol, eff)
+		sched := o.rollSchedule(symbol)
+		feed, err := o.feedFor(symbol, spec)
 		if err != nil {
 			return nil, fmt.Errorf("%s: tick 源不可用：%w", symbol, err)
 		}
 		feed.SetCacheWindow(portfolioPrefetchDays, portfolioKeepDays)
-		bars, err := o.barsFor(symbol, eff)
+		bars, err := o.barsFor(symbol, spec)
 		if err != nil {
 			return nil, err
 		}
-		syms = append(syms, moon.SymbolConfig{Spec: eff, Bars: bars, Feed: feed, Contract: o.contract})
+		if sched != nil {
+			syms = append(syms, moon.SymbolConfig{
+				Spec: spec, Bars: bars, Feed: feed,
+				RollSchedule: sched, RollMode: o.rollMode, AdjustMode: o.rollAdjust,
+			})
+		} else {
+			syms = append(syms, moon.SymbolConfig{Spec: eff, Bars: bars, Feed: feed, Contract: o.contract})
+		}
 	}
 	// 品种已在 parseSymbols 排序；RunPortfolio 也会再排一次。
 	cfg := moon.PortfolioConfig{
@@ -467,6 +555,7 @@ func report(o *opts, symbol string, res *moon.Result) {
 		o.strategy, symbol, o.startS, o.endS, o.tf, o.feeMult)
 	barSrc, _ := cacheStatus(o, []string{symbol})
 	fmt.Printf("bar 数据   %s（缓存目录：%s）\n", barSrc, o.cacheDir)
+	printRollSummary(o, []string{symbol}, res)
 	fmt.Printf("bars=%d  腿=%d  回合=%d  被拒开仓=%d\n",
 		res.Bars, len(res.Trades), len(moon.RS(res.Trades)), res.Rejected)
 	printResultStats(res)
@@ -478,6 +567,7 @@ func reportPortfolio(o *opts, symbols []string, res *moon.Result) {
 		o.strategy, strings.Join(symbols, ","), o.startS, o.endS, o.tf, o.feeMult)
 	barSrc, bySym := cacheStatus(o, symbols)
 	fmt.Printf("bar 数据   %s（缓存目录：%s）\n", barSrc, o.cacheDir)
+	printRollSummary(o, symbols, res)
 	for _, s := range symbols {
 		src := "tick 现合成"
 		if bySym[s] {
@@ -495,6 +585,28 @@ func reportPortfolio(o *opts, symbols []string, res *moon.Result) {
 		for _, x := range outs {
 			fmt.Printf("  %-6s n=%-4d 均值=%+.4f 胜率=%5.1f%% 净/风险=%+.4f 毛利=%+.2f 手续费=%.2f\n",
 				x.Symbol, x.R.N, x.R.Mean, x.R.Win, x.Net, x.Gross, x.Fees)
+		}
+	}
+}
+
+// printRollSummary 打印换月表来源与触发的换月记录（未启用换月时静默）。
+func printRollSummary(o *opts, symbols []string, res *moon.Result) {
+	if o.rollMode == moon.RollNone || len(o.rollSchedules) == 0 {
+		return
+	}
+	fmt.Printf("换月       模式=%s 复权=%s\n", o.rollMode, o.rollAdjust)
+	for _, sym := range symbols {
+		if rs := o.rollSchedules[sym]; rs != nil {
+			fmt.Printf("           %s: schedule=%s 覆盖=[%s,%s) 轮数=%d 初始=%s\n",
+				sym, rs.ID(), rs.Coverage.From, rs.Coverage.To, len(rs.Rolls), rs.Initial)
+		}
+	}
+	if len(res.Rolls) > 0 {
+		fmt.Printf("换月执行   %d 次：\n", len(res.Rolls))
+		for _, r := range res.Rolls {
+			fmt.Printf("           %s %s→%s @%d(%s) 旧价=%.4f 新价=%.4f 手数=%.0f 成本=%.2f\n",
+				r.Symbol, r.Old, r.New, r.Ts, time.Unix(r.Ts, 0).In(cst).Format("2006-01-02 15:04"),
+				r.OldPx, r.NewPx, r.Lots, r.Fees)
 		}
 	}
 }
@@ -534,7 +646,7 @@ func printResultStats(res *moon.Result) {
 		cnt[t.Reason]++
 	}
 	fmt.Printf("出场原因  ")
-	for _, r := range []moon.ExitReason{moon.ExitStop, moon.ExitTarget, moon.ExitFlat, moon.ExitSignal, moon.ExitEnd} {
+	for _, r := range []moon.ExitReason{moon.ExitStop, moon.ExitTarget, moon.ExitFlat, moon.ExitSignal, moon.ExitRoll, moon.ExitEnd} {
 		if cnt[r] > 0 {
 			fmt.Printf("%s=%d ", r, cnt[r])
 		}
@@ -556,7 +668,7 @@ func writeCSV(path string, trades []moon.Trade) error {
 	// openId 必须导出：一笔开仓可能对应多条平仓腿（半仓止盈 + 止损），
 	// 下游要按 (tag, openId) 合并回同一个回合；也只有它能区分
 	// 「同一秒、同方向的独立开仓」——那种情况下 entryTs 和 dir 完全一样。
-	hdr := []string{"tag", "openId", "symbol", "seq", "dir", "entryTs", "exitTs", "entryPx", "exitPx", "lots", "stopPx", "risk", "r", "fees", "reason"}
+	hdr := []string{"tag", "openId", "symbol", "seq", "dir", "entryTs", "exitTs", "entryPx", "exitPx", "lots", "stopPx", "risk", "r", "fees", "reason", "contract", "exitContract"}
 	if err := w.Write(hdr); err != nil {
 		return err
 	}
@@ -567,6 +679,7 @@ func writeCSV(path string, trades []moon.Trade) error {
 			fmt.Sprintf("%.4f", t.EntryPx), fmt.Sprintf("%.4f", t.ExitPx),
 			fmt.Sprintf("%.4f", t.Lots), fmt.Sprintf("%.4f", t.StopPx),
 			fmt.Sprintf("%.4f", t.Risk), fmt.Sprintf("%.4f", t.R), fmt.Sprintf("%.2f", t.Fees), string(t.Reason),
+			t.Contract, t.ExitContract,
 		}
 		if err := w.Write(rec); err != nil {
 			return err

@@ -18,6 +18,7 @@ const (
 	ExitFlat   ExitReason = "flat"   // 时段强平
 	ExitSignal ExitReason = "signal" // 策略主动平仓
 	ExitEnd    ExitReason = "end"    // 回测结束强制平
+	ExitRoll   ExitReason = "roll"   // 换月强平/移仓平旧合约
 )
 
 // Position 当前持仓。
@@ -40,6 +41,10 @@ type Trade struct {
 	EntryPx float64
 	ExitPx  float64
 	Lots    float64
+	// Contract 入场时的真实合约；ExitContract 出场时的真实合约。
+	// 正常交易两者相同；换月平旧仓时 ExitContract 仍是旧合约。
+	Contract     string
+	ExitContract string
 	// OpenID 开仓笔的唯一标识（同一笔的部分平仓共享它）。
 	// 回合统计按它归组：同一秒、同方向的两笔独立开仓必须是两个回合。
 	OpenID int64

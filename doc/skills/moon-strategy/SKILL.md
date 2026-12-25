@@ -260,6 +260,14 @@ runner 直接支持：
 | `-tag` | 自动指纹 | 多臂合并统计的标签 |
 | `-spec` | 内置表 | 品种参数 JSON（乘数/保证金/手续费） |
 | `-contract` | 空 | 具体合约（如 `fu2607`）；给了才启用按合约/月份费率 |
+| `-roll-file` | 空 | 单品种换月表 JSON（本地冻结，回测不联网） |
+| `-roll-dir` | 空 | 组合回测换月表目录（`<symbol>.json`） |
+| `-roll-mode` | `flat` | 换月处理：`flat` 换月前强平 / `transfer` 自动移仓 / `none` 关闭 |
+| `-roll-adjust` | `diff` | 策略历史连续复权：`diff` / `ratio` / `none` |
+| `-roll-sync` | `false` | 生成/刷新换月表后退出（配 `-roll-file/-roll-dir`） |
+| `-roll-url` | 空 | ctpmonitor HTTP 地址（如 `http://127.0.0.1:8000`），`-roll-sync` 优先调 `/rolls` |
+| `-roll-source` | `auto` | `auto`（有 roll-url 优先 ctpmonitor，失败回退 TDengine）/ `ctpmonitor` / `tdengine` |
+| `-roll-rule` | `oi_lead_2d` | TDengine 推导规则：`oi_lead_2d` / `volume_lead_2d` 等 |
 | `-cache` | `~/.cache/moon` | 合成 bar 本地缓存；`""` 禁用 |
 | `-td-url` / `-td-user` / `-td-pass` | `ws://127.0.0.1:6041` / `root` / `taosdata` | TDengine WebSocket（taosWS） |
 | `-json` / `-report-json` / `-out` | — | stdout JSON / JSON 文件 / 逐笔 CSV |
@@ -322,6 +330,12 @@ tick，所以运行前必须有可访问的 TDengine（或用自定义 `TickFeed
 10. **spec 是会变的业务数据**：内置 10 个品种，用 `-spec` 覆盖；只有传 `-contract`
     才启用按合约/月份分化的费率。主连回测不传 `contract` 时，月份费率不生效。
     三个费率字段都必须填，`0` 表示免费（但不能三个全 0）。
+    **换月回测**：用 `-roll-sync` 生成 `rolls/<symbol>.json`（配置 `-roll-url` 时
+    优先调 ctpmonitor `GET /rolls`，否则/失败回退 TDengine 逐合约推导），回测时用
+    `-roll-file`/`-roll-dir` 读取；默认 `-roll-mode flat` 在换月前按旧合约最后行情
+    平仓（`ExitRoll`），`transfer` 自动移仓并计真实换月成本；`-roll-adjust diff`
+    只调整 `History/HistoryOf` 副本使指标连续，成交/止损/权益仍用真实合约价。
+    换月表 hash 进 Tag/缓存/报告，覆盖不足直接报错；实盘仍只交易具体合约，不自动换月。
 11. **没有 tick 的 bar 只能兜底**：引擎用 bar 的 OHLC 判出场并记 warning。
     这种区间结论不可信，不要用它下结论。
 12. **组合回测是一个账户**：`-symbols` / `RunPortfolio` 共享资金与保证金；

@@ -14,6 +14,9 @@ package core
 // Bar 一根**已收盘**的 K 线。Start 是 bar 开始时间（unix 秒，CST）。
 type Bar struct {
 	Start int64
+	// Contract 该 bar 所属的真实合约（如 AP2701）。换月回测里由 TDFeed
+	// 按 tick 的 Contract 打标；为空表示未启用合约映射。
+	Contract string
 	// TradingDay 该 bar 所属的**交易所交易日**（YYYYMMDD），来自 tick 的 CTP 字段。
 	// 0 表示未知（无 tick 来源），调用方回退到 TradingDay(Start) 的自然日推算。
 	//

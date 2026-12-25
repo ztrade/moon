@@ -39,13 +39,14 @@ func AggregateTicks(ticks []Tick, period int64) []Bar {
 // 查询本来就是逐天发的，之前只是把结果拼成了一个大切片。
 // TickAgg 是有状态的 tick→bar 合成器。
 type TickAgg struct {
-	period  int64
-	bars    []Bar
-	cur     Bar
-	has     bool
-	lastVol float64
-	lastDay string
-	first   bool
+	period       int64
+	bars         []Bar
+	cur          Bar
+	has          bool
+	lastVol      float64
+	lastDay      string
+	lastContract string
+	first        bool
 }
 
 func NewTickAgg(period int64) *TickAgg {
@@ -58,6 +59,17 @@ func NewTickAgg(period int64) *TickAgg {
 // Add 喂入一批 tick（须按时间升序，且上一批的末尾早于下一批的开头）。
 func (a *TickAgg) Add(ticks []Tick) {
 	for _, t := range ticks {
+		// 换月时合约切换：旧合约的 bar 立即收口，新合约的累计成交量重新建基准，
+		// 否则新合约第一条 tick 会拿旧合约累计量做差，造出巨量/假 bar。
+		if t.Contract != "" && a.lastContract != "" && t.Contract != a.lastContract {
+			a.flush()
+			a.lastVol = 0
+			a.lastDay = ""
+			a.first = true
+		}
+		if t.Contract != "" {
+			a.lastContract = t.Contract
+		}
 		inc := t.Volume - a.lastVol
 		if a.first {
 			inc = 0 // 首条只作基准
@@ -78,7 +90,7 @@ func (a *TickAgg) Add(ticks []Tick) {
 		b := int64(t.Ts) / a.period * a.period
 		if !a.has || b != a.cur.Start {
 			a.flush()
-			a.cur = Bar{Start: b, Open: t.Last, High: t.Last, Low: t.Last, Close: t.Last,
+			a.cur = Bar{Start: b, Contract: t.Contract, Open: t.Last, High: t.Last, Low: t.Last, Close: t.Last,
 				TradingDay: ParseTradingDay(t.TradingDay)}
 			a.has = true
 		}
