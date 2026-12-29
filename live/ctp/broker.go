@@ -22,11 +22,46 @@ import (
 	live "github.com/ztrade/moon/live"
 )
 
+// traderAPI is the subset of CThostFtdcTraderApi used by Broker. It lets
+// tests replace the C++ API with a deterministic fake.
+type traderAPI interface {
+	Init()
+	Release()
+	RegisterSpi(spi zctp.CThostFtdcTraderSpi)
+	SubscribePrivateTopic(nResumeType zctp.THOST_TE_RESUME_TYPE, nSeqNo int)
+	SubscribePublicTopic(nResumeType zctp.THOST_TE_RESUME_TYPE)
+	RegisterFront(front string)
+	ReqAuthenticate(*zctp.CThostFtdcReqAuthenticateField, int) int
+	ReqUserLogin(*zctp.CThostFtdcReqUserLoginField, int) int
+	ReqSettlementInfoConfirm(*zctp.CThostFtdcSettlementInfoConfirmField, int) int
+	ReqOrderInsert(*zctp.CThostFtdcInputOrderField, int) int
+	ReqOrderAction(*zctp.CThostFtdcInputOrderActionField, int) int
+	ReqQryInvestorPosition(*zctp.CThostFtdcQryInvestorPositionField, int) int
+	ReqQryTradingAccount(*zctp.CThostFtdcQryTradingAccountField, int) int
+	ReqQryOrder(*zctp.CThostFtdcQryOrderField, int) int
+	ReqQryTrade(*zctp.CThostFtdcQryTradeField, int) int
+	ReqQryInstrument(*zctp.CThostFtdcQryInstrumentField, int) int
+}
+
+type retryAction int
+
+const (
+	retryNone retryAction = iota
+	retryAuthenticate
+	retryLogin
+	retrySettlement
+)
+
+const (
+	defaultLoginRetryInitial = 2 * time.Second
+	defaultLoginRetryMax     = 30 * time.Second
+)
+
 // Broker 是 CTP 交易适配器，拥有一个 TdApi 实例。
 type Broker struct {
 	cfg                   Config
 	symbols               map[string]Symbol
-	api                   *zctp.CThostFtdcTraderApi
+	api                   traderAPI
 	spi                   *tdSpi
 	events                chan live.BrokerEvent
 	ctx                   context.Context
@@ -41,6 +76,19 @@ type Broker struct {
 	closed                bool
 	ready                 bool
 	started               bool
+	connected             bool
+	frontLost             bool
+	authPending           bool
+	loginPending          bool
+	settlePending         bool
+	everReady             bool
+	retryAction           retryAction
+	retryTimer            *time.Timer
+	retrySeq              uint64
+	retryDelay            time.Duration
+	retryInitial          time.Duration
+	retryMax              time.Duration
+	statusDetail          string
 	frontID               int
 	sessionID             int
 	tradingDay            string
@@ -166,6 +214,25 @@ func (b *Broker) OrderRef(clientID string) string {
 
 func (b *Broker) Events() <-chan live.BrokerEvent { return b.events }
 
+// Ready reports whether the TD session is logged in and settlement-confirmed.
+func (b *Broker) Ready() bool {
+	ready, _ := b.Status()
+	return ready
+}
+
+// Status reports trader readiness and a short human-readable reason. It is
+// used by the API/UI to show when the TD session is waiting to re-login.
+func (b *Broker) Status() (bool, string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	ready := b.ready && !b.closed && b.api != nil
+	detail := b.statusDetail
+	if ready && detail == "" {
+		detail = "ready"
+	}
+	return ready, detail
+}
+
 // Synced 实现 live.SyncBroker：初始持仓与资金查询都成功返回后关闭。
 func (b *Broker) Synced() <-chan struct{} {
 	b.mu.Lock()
@@ -222,8 +289,15 @@ func (b *Broker) Start(ctx context.Context) error {
 		return fmt.Errorf("ctp td: broker is closed")
 	}
 	engCtx, cancel := context.WithCancel(ctx)
+	b.cancelRetryLocked()
 	b.started = true
 	b.ready = false
+	b.connected = false
+	b.frontLost = false
+	b.authPending, b.loginPending, b.settlePending = false, false, false
+	b.everReady = false
+	b.retryDelay = 0
+	b.statusDetail = "connecting"
 	b.ctx, b.cancel = engCtx, cancel
 	b.startCh = make(chan error, 1)
 	b.refreshCh = make(chan struct{}, 1)
@@ -292,8 +366,15 @@ func (b *Broker) cleanupStart() {
 	cancelFn := b.cancel
 	b.cancel = nil
 	b.ctx = nil
+	b.cancelRetryLocked()
 	b.started = false
 	b.ready = false
+	b.connected = false
+	b.frontLost = true
+	b.authPending, b.loginPending, b.settlePending = false, false, false
+	b.everReady = false
+	b.retryDelay = 0
+	b.statusDetail = ""
 	b.mu.Unlock()
 	if cancelFn != nil {
 		cancelFn()
@@ -312,6 +393,11 @@ func (b *Broker) Close() error {
 	b.closed = true
 	b.started = false
 	b.ready = false
+	b.connected = false
+	b.frontLost = true
+	b.authPending, b.loginPending, b.settlePending = false, false, false
+	b.cancelRetryLocked()
+	b.statusDetail = "closed"
 	api := b.api
 	b.api = nil
 	b.spi = nil
@@ -828,7 +914,7 @@ func (b *Broker) queryLoop() {
 	defer ticker.Stop()
 	for {
 		select {
-		case <-b.ctx.Done():
+		case <-b.ctxDone():
 			return
 		case <-ticker.C:
 		case <-b.refreshCh:
@@ -851,7 +937,7 @@ func (b *Broker) orderQueryLoop() {
 	defer tradeTicker.Stop()
 	for {
 		select {
-		case <-b.ctx.Done():
+		case <-b.ctxDone():
 			return
 		case <-ticker.C:
 			b.queryOrders()
@@ -1311,6 +1397,158 @@ func (b *Broker) refresh() {
 	}
 }
 
+func (b *Broker) retryBounds() (time.Duration, time.Duration) {
+	initial := b.retryInitial
+	if initial <= 0 {
+		initial = defaultLoginRetryInitial
+	}
+	maximum := b.retryMax
+	if maximum <= 0 {
+		maximum = defaultLoginRetryMax
+	}
+	if maximum < initial {
+		maximum = initial
+	}
+	return initial, maximum
+}
+
+// cancelRetryLocked invalidates any outstanding retry timer. The caller must
+// hold b.mu.
+func (b *Broker) cancelRetryLocked() {
+	b.retrySeq++
+	if b.retryTimer != nil {
+		b.retryTimer.Stop()
+		b.retryTimer = nil
+	}
+	b.retryAction = retryNone
+}
+
+// scheduleRetryLocked arms one retry timer with capped exponential backoff.
+// The caller must hold b.mu.
+func (b *Broker) scheduleRetryLocked(action retryAction, reason string) {
+	if b.closed || b.api == nil || b.frontLost || b.ready {
+		return
+	}
+	b.cancelRetryLocked()
+	initial, maximum := b.retryBounds()
+	delay := b.retryDelay
+	if delay <= 0 {
+		delay = initial
+	} else {
+		delay *= 2
+		if delay > maximum {
+			delay = maximum
+		}
+	}
+	b.retryDelay = delay
+	b.retryAction = action
+	b.statusDetail = fmt.Sprintf("%s (retry in %s)", reason, delay)
+	seq := b.retrySeq
+	b.retryTimer = time.AfterFunc(delay, func() {
+		b.runSessionRetry(seq, action, reason)
+	})
+}
+
+func (b *Broker) runSessionRetry(seq uint64, action retryAction, reason string) {
+	b.mu.Lock()
+	if seq != b.retrySeq || b.closed || b.api == nil || b.frontLost || b.ready {
+		b.mu.Unlock()
+		return
+	}
+	if b.authPending || b.loginPending || b.settlePending {
+		// A request from the previous callback is still in flight. Do not
+		// send a duplicate login; check again after another backoff.
+		b.scheduleRetryLocked(action, reason)
+		b.mu.Unlock()
+		return
+	}
+	b.retryTimer = nil
+	b.retryAction = retryNone
+	b.mu.Unlock()
+	log.Printf("ctp td: %s; retrying session setup", reason)
+	s := &tdSpi{b: b}
+	switch action {
+	case retryAuthenticate:
+		s.startSession()
+	case retryLogin:
+		s.login()
+	case retrySettlement:
+		s.confirmSettlement()
+	}
+}
+
+func (s *tdSpi) sessionFailure(err error, action retryAction) {
+	b := s.b
+	if action == retryLogin {
+		msg := err.Error()
+		if strings.Contains(msg, "未认证") || strings.Contains(msg, "认证失效") || strings.Contains(msg, "重新认证") {
+			action = retryAuthenticate
+		}
+	}
+	b.mu.Lock()
+	b.statusDetail = err.Error()
+	everReady := b.everReady
+	if everReady && !b.frontLost && !b.closed && b.api != nil && !b.ready {
+		b.scheduleRetryLocked(action, err.Error())
+		b.mu.Unlock()
+		// Log each retry to the file, but avoid flooding the UI event channel
+		// for hours while the market is closed.
+		log.Printf("ctp td: %v (retry scheduled)", err)
+		return
+	}
+	b.mu.Unlock()
+	if everReady {
+		log.Printf("ctp td: %v", err)
+		return
+	}
+	b.logError("%v", err)
+	b.signalStart(err)
+}
+
+func (b *Broker) markSessionLost(reason string) {
+	b.mu.Lock()
+	if b.closed || b.api == nil {
+		b.mu.Unlock()
+		return
+	}
+	wasReady := b.ready
+	b.ready = false
+	b.authPending, b.loginPending, b.settlePending = false, false, false
+	b.statusDetail = reason
+	action := retryLogin
+	if !b.frontLost && b.everReady {
+		if b.retryTimer == nil || b.retryAction == retryNone {
+			b.retryDelay = 0
+			b.scheduleRetryLocked(action, reason)
+		}
+	} else {
+		b.cancelRetryLocked()
+	}
+	b.mu.Unlock()
+	if wasReady {
+		b.logError("ctp td: 交易会话失效：%s，准备重新登录", reason)
+	}
+}
+
+func sessionLostInfo(info *zctp.CThostFtdcRspInfoField) bool {
+	if info == nil || info.ErrorID == 0 {
+		return false
+	}
+	msg := strings.TrimSpace(info.ErrorMsg)
+	if msg == "" {
+		return false
+	}
+	for _, key := range []string{
+		"未登录", "登录失效", "登录超时", "会话失效", "会话已失效",
+		"重新登录", "未认证", "认证失效",
+	} {
+		if strings.Contains(msg, key) {
+			return true
+		}
+	}
+	return false
+}
+
 type tdSpi struct {
 	*zctp.CThostFtdcTraderSpiBase
 	b *Broker
@@ -1318,70 +1556,130 @@ type tdSpi struct {
 
 func (s *tdSpi) OnFrontConnected() {
 	log.Printf("ctp td: front connected")
-	s.b.mu.Lock()
-	s.b.ready = false
-	api := s.b.api
-	cfg := s.b.cfg
-	s.b.mu.Unlock()
-	if api == nil {
+	b := s.b
+	b.mu.Lock()
+	if b.closed || b.api == nil {
+		b.mu.Unlock()
 		return
 	}
-	if cfg.AppID != "" || cfg.AuthCode != "" {
-		req := &zctp.CThostFtdcReqAuthenticateField{
-			BrokerID: cfg.BrokerID, UserID: cfg.UserID,
-			AppID: cfg.AppID, AuthCode: cfg.AuthCode,
-		}
-		if ret := api.ReqAuthenticate(req, 0); ret != 0 {
-			s.b.signalStart(fmt.Errorf("ctp td: ReqAuthenticate returned %d", ret))
-		}
-		return
-	}
-	s.login()
+	b.connected = true
+	b.frontLost = false
+	b.ready = false
+	b.authPending, b.loginPending, b.settlePending = false, false, false
+	b.cancelRetryLocked()
+	b.retryDelay = 0
+	b.statusDetail = "front connected, logging in"
+	b.mu.Unlock()
+	s.startSession()
 }
 
 func (s *tdSpi) OnFrontDisconnected(reason int) {
-	s.b.mu.Lock()
-	s.b.ready = false
-	s.b.mu.Unlock()
+	b := s.b
+	b.mu.Lock()
+	wasReady := b.ready
+	b.connected = false
+	b.frontLost = true
+	b.ready = false
+	b.authPending, b.loginPending, b.settlePending = false, false, false
+	b.cancelRetryLocked()
+	b.retryDelay = 0
+	b.statusDetail = fmt.Sprintf("front disconnected, reason=%d", reason)
+	b.mu.Unlock()
 	log.Printf("ctp td: front disconnected, reason=%d", reason)
+	if wasReady {
+		b.logError("ctp td: 交易前置断开（原因码 %d），暂不可下单，等待自动重连", reason)
+	}
 }
 
 func (s *tdSpi) OnHeartBeatWarning(lapse int) {
 	log.Printf("ctp td: heartbeat warning, lapse=%d", lapse)
 }
 
-func (s *tdSpi) login() {
+func (s *tdSpi) startSession() {
 	s.b.mu.Lock()
-	api := s.b.api
 	cfg := s.b.cfg
 	s.b.mu.Unlock()
-	if api == nil {
-		return
-	}
-	req := &zctp.CThostFtdcReqUserLoginField{
-		BrokerID: cfg.BrokerID, UserID: cfg.UserID, Password: cfg.Password,
-		UserProductInfo: cfg.UserProductInfo, InterfaceProductInfo: cfg.InterfaceProductInfo,
-	}
-	if ret := api.ReqUserLogin(req, 0); ret != 0 {
-		s.b.signalStart(fmt.Errorf("ctp td: ReqUserLogin returned %d", ret))
-	}
-}
-
-func (s *tdSpi) OnRspAuthenticate(p *zctp.CThostFtdcRspAuthenticateField, info *zctp.CThostFtdcRspInfoField, _ int, _ bool) {
-	if info != nil && info.ErrorID != 0 {
-		err := fmt.Errorf("ctp td: authenticate failed: %d %s", info.ErrorID, info.ErrorMsg)
-		s.b.logError("%v", err)
-		s.b.signalStart(err)
+	if cfg.AppID != "" || cfg.AuthCode != "" {
+		s.authenticate()
 		return
 	}
 	s.login()
 }
 
+func (s *tdSpi) authenticate() {
+	b := s.b
+	b.mu.Lock()
+	if b.closed || b.api == nil || b.frontLost || b.ready ||
+		b.authPending || b.loginPending || b.settlePending {
+		b.mu.Unlock()
+		return
+	}
+	b.cancelRetryLocked()
+	b.authPending = true
+	b.statusDetail = "authenticating"
+	api := b.api
+	cfg := b.cfg
+	b.mu.Unlock()
+	req := &zctp.CThostFtdcReqAuthenticateField{
+		BrokerID: cfg.BrokerID, UserID: cfg.UserID,
+		AppID: cfg.AppID, AuthCode: cfg.AuthCode,
+	}
+	if ret := api.ReqAuthenticate(req, 0); ret != 0 {
+		err := fmt.Errorf("ctp td: ReqAuthenticate returned %d", ret)
+		b.mu.Lock()
+		b.authPending = false
+		b.mu.Unlock()
+		s.sessionFailure(err, retryAuthenticate)
+	}
+}
+
+func (s *tdSpi) login() {
+	b := s.b
+	b.mu.Lock()
+	if b.closed || b.api == nil || b.frontLost || b.ready ||
+		b.authPending || b.loginPending || b.settlePending {
+		b.mu.Unlock()
+		return
+	}
+	b.cancelRetryLocked()
+	b.loginPending = true
+	b.statusDetail = "logging in"
+	api := b.api
+	cfg := b.cfg
+	b.mu.Unlock()
+	req := &zctp.CThostFtdcReqUserLoginField{
+		BrokerID: cfg.BrokerID, UserID: cfg.UserID, Password: cfg.Password,
+		UserProductInfo: cfg.UserProductInfo, InterfaceProductInfo: cfg.InterfaceProductInfo,
+	}
+	if ret := api.ReqUserLogin(req, 0); ret != 0 {
+		err := fmt.Errorf("ctp td: ReqUserLogin returned %d", ret)
+		b.mu.Lock()
+		b.loginPending = false
+		b.mu.Unlock()
+		s.sessionFailure(err, retryLogin)
+	}
+}
+
+func (s *tdSpi) OnRspAuthenticate(p *zctp.CThostFtdcRspAuthenticateField, info *zctp.CThostFtdcRspInfoField, _ int, _ bool) {
+	s.b.mu.Lock()
+	s.b.authPending = false
+	s.b.mu.Unlock()
+	if info != nil && info.ErrorID != 0 {
+		err := fmt.Errorf("ctp td: authenticate failed: %d %s", info.ErrorID, info.ErrorMsg)
+		s.sessionFailure(err, retryAuthenticate)
+		return
+	}
+	log.Printf("ctp td: authenticate ok")
+	s.login()
+}
+
 func (s *tdSpi) OnRspUserLogin(p *zctp.CThostFtdcRspUserLoginField, info *zctp.CThostFtdcRspInfoField, _ int, _ bool) {
+	s.b.mu.Lock()
+	s.b.loginPending = false
+	s.b.mu.Unlock()
 	if info != nil && info.ErrorID != 0 {
 		err := fmt.Errorf("ctp td: login failed: %d %s", info.ErrorID, info.ErrorMsg)
-		s.b.logError("%v", err)
-		s.b.signalStart(err)
+		s.sessionFailure(err, retryLogin)
 		return
 	}
 	if p != nil {
@@ -1399,66 +1697,109 @@ func (s *tdSpi) OnRspUserLogin(p *zctp.CThostFtdcRspUserLoginField, info *zctp.C
 }
 
 func (s *tdSpi) confirmSettlement() {
-	s.b.mu.Lock()
-	api := s.b.api
-	cfg := s.b.cfg
-	s.b.mu.Unlock()
-	if api == nil {
+	b := s.b
+	b.mu.Lock()
+	if b.closed || b.api == nil || b.frontLost || b.ready ||
+		b.authPending || b.loginPending || b.settlePending {
+		b.mu.Unlock()
 		return
 	}
+	b.cancelRetryLocked()
+	b.settlePending = true
+	b.statusDetail = "confirming settlement"
+	api := b.api
+	cfg := b.cfg
+	b.mu.Unlock()
 	req := &zctp.CThostFtdcSettlementInfoConfirmField{
 		BrokerID: cfg.BrokerID, InvestorID: cfg.UserID,
 	}
 	if ret := api.ReqSettlementInfoConfirm(req, 0); ret != 0 {
-		s.b.signalStart(fmt.Errorf("ctp td: ReqSettlementInfoConfirm returned %d", ret))
+		err := fmt.Errorf("ctp td: ReqSettlementInfoConfirm returned %d", ret)
+		b.mu.Lock()
+		b.settlePending = false
+		b.mu.Unlock()
+		s.sessionFailure(err, retrySettlement)
 	}
 }
 
 func (s *tdSpi) OnRspSettlementInfoConfirm(p *zctp.CThostFtdcSettlementInfoConfirmField, info *zctp.CThostFtdcRspInfoField, _ int, _ bool) {
+	b := s.b
+	b.mu.Lock()
+	b.settlePending = false
 	if info != nil && info.ErrorID != 0 {
+		b.mu.Unlock()
 		err := fmt.Errorf("ctp td: settlement confirm failed: %d %s", info.ErrorID, info.ErrorMsg)
-		s.b.logError("%v", err)
-		s.b.signalStart(err)
+		s.sessionFailure(err, retrySettlement)
 		return
 	}
-	s.b.mu.Lock()
-	s.b.ready = true
-	s.b.mu.Unlock()
-	log.Printf("ctp td: settlement confirmed, trader ready")
-	s.b.signalStart(nil)
-	s.b.mu.Lock()
-	firstQuery := !s.b.queryStarted
-	if firstQuery {
-		s.b.queryStarted = true
+	if b.closed || b.api == nil || b.frontLost {
+		b.mu.Unlock()
+		return
 	}
-	s.b.mu.Unlock()
+	recovered := b.everReady && !b.ready
+	b.ready = true
+	b.everReady = true
+	b.cancelRetryLocked()
+	b.retryDelay = 0
+	b.statusDetail = "ready"
+	firstQuery := !b.queryStarted
+	if firstQuery {
+		b.queryStarted = true
+	}
+	b.mu.Unlock()
+	if recovered {
+		log.Printf("ctp td: settlement confirmed, trader ready again")
+		b.logInfo("ctp td: 交易通道已恢复就绪")
+	} else {
+		log.Printf("ctp td: settlement confirmed, trader ready")
+	}
+	b.signalStart(nil)
 	if firstQuery {
 		// Positions and account are the most important state after login;
 		// load them before the potentially slow full instrument catalog.
 		// The query slot still serializes every ReqQry call.
-		go s.b.queryLoop()
-		go s.b.orderQueryLoop()
+		go b.queryLoop()
+		go b.orderQueryLoop()
 		go func() {
 			time.Sleep(500 * time.Millisecond)
-			s.b.queryOrders()
-			s.b.queryTrades()
-			s.b.queryPositions()
-			s.b.queryAccount()
-			s.b.queryInstruments()
+			b.queryOrders()
+			b.queryTrades()
+			b.queryPositions()
+			b.queryAccount()
+			b.queryInstruments()
 		}()
 	}
-	s.b.refresh()
+	b.refresh()
+}
+
+func (s *tdSpi) OnRspUserLogout(p *zctp.CThostFtdcUserLogoutField, info *zctp.CThostFtdcRspInfoField, _ int, _ bool) {
+	if info != nil && info.ErrorID != 0 {
+		log.Printf("ctp td: logout failed: %d %s", info.ErrorID, info.ErrorMsg)
+		return
+	}
+	log.Printf("ctp td: session logged out")
+	s.b.markSessionLost("交易前置已登出")
+}
+
+func (s *tdSpi) checkSessionLost(info *zctp.CThostFtdcRspInfoField) bool {
+	if !sessionLostInfo(info) {
+		return false
+	}
+	s.b.markSessionLost(fmt.Sprintf("trading session lost: %d %s", info.ErrorID, info.ErrorMsg))
+	return true
 }
 
 func (s *tdSpi) OnRspOrderInsert(p *zctp.CThostFtdcInputOrderField, info *zctp.CThostFtdcRspInfoField, _ int, _ bool) {
 	if info == nil || info.ErrorID == 0 {
 		return
 	}
+	s.checkSessionLost(info)
 	s.rejectOrder(p, info)
 }
 
 func (s *tdSpi) OnErrRtnOrderInsert(p *zctp.CThostFtdcInputOrderField, info *zctp.CThostFtdcRspInfoField) {
 	if info != nil && info.ErrorID != 0 {
+		s.checkSessionLost(info)
 		s.rejectOrder(p, info)
 	}
 }
@@ -1501,6 +1842,7 @@ func (s *tdSpi) OnRspOrderAction(p *zctp.CThostFtdcInputOrderActionField, info *
 	errID, errMsg := 0, ""
 	if info != nil {
 		errID, errMsg = info.ErrorID, info.ErrorMsg
+		s.checkSessionLost(info)
 	}
 	s.b.handleCancelResult(reqID, errID, errMsg)
 }
@@ -1509,6 +1851,7 @@ func (s *tdSpi) OnErrRtnOrderAction(p *zctp.CThostFtdcOrderActionField, info *zc
 	if p == nil || info == nil || info.ErrorID == 0 {
 		return
 	}
+	s.checkSessionLost(info)
 	s.b.handleCancelResult(p.RequestID, info.ErrorID, info.ErrorMsg)
 }
 
@@ -1517,6 +1860,10 @@ func (s *tdSpi) OnRspError(info *zctp.CThostFtdcRspInfoField, _ int, _ bool) {
 		return
 	}
 	s.b.logError("ctp td: error %d %s", info.ErrorID, info.ErrorMsg)
+	if s.checkSessionLost(info) {
+		s.b.failActiveQuery()
+		return
+	}
 	if strings.Contains(info.ErrorMsg, "查询") || strings.Contains(info.ErrorMsg, "未就绪") {
 		s.b.failActiveQuery()
 	}
@@ -1641,6 +1988,7 @@ func (s *tdSpi) OnRspQryInstrument(p *zctp.CThostFtdcInstrumentField, info *zctp
 		exchange := s.b.instrumentReqExchange[reqID]
 		s.b.mu.Unlock()
 		s.b.logError("ctp td: query instruments %s: %d %s", instrumentExchangeLabel(exchange), info.ErrorID, info.ErrorMsg)
+		s.checkSessionLost(info)
 		s.b.signalInstrumentDone(reqID)
 		return
 	}
@@ -1759,6 +2107,7 @@ func instrumentFromCTP(p *zctp.CThostFtdcInstrumentField) live.Instrument {
 func (s *tdSpi) OnRspQryOrder(p *zctp.CThostFtdcOrderField, info *zctp.CThostFtdcRspInfoField, reqID int, last bool) {
 	if info != nil && info.ErrorID != 0 {
 		s.b.logError("ctp td: query orders: %d %s", info.ErrorID, info.ErrorMsg)
+		s.checkSessionLost(info)
 		s.b.signalOrderDone(reqID)
 		return
 	}
@@ -1877,6 +2226,7 @@ func (s *tdSpi) emitOrderSync(reqID int) {
 func (s *tdSpi) OnRspQryTrade(p *zctp.CThostFtdcTradeField, info *zctp.CThostFtdcRspInfoField, reqID int, last bool) {
 	if info != nil && info.ErrorID != 0 {
 		s.b.logError("ctp td: query trades: %d %s", info.ErrorID, info.ErrorMsg)
+		s.checkSessionLost(info)
 		s.b.signalTradeDone(reqID)
 		return
 	}
@@ -1945,6 +2295,7 @@ func (s *tdSpi) OnRspQryTrade(p *zctp.CThostFtdcTradeField, info *zctp.CThostFtd
 func (s *tdSpi) OnRspQryInvestorPosition(p *zctp.CThostFtdcInvestorPositionField, info *zctp.CThostFtdcRspInfoField, reqID int, last bool) {
 	if info != nil && info.ErrorID != 0 {
 		s.b.logError("ctp td: query position: %d %s", info.ErrorID, info.ErrorMsg)
+		s.checkSessionLost(info)
 		s.b.signalPosDone(reqID)
 		return
 	}
@@ -2147,6 +2498,7 @@ func accountFromCTP(p *zctp.CThostFtdcTradingAccountField) *live.Account {
 func (s *tdSpi) OnRspQryTradingAccount(p *zctp.CThostFtdcTradingAccountField, info *zctp.CThostFtdcRspInfoField, reqID int, last bool) {
 	if info != nil && info.ErrorID != 0 {
 		s.b.logError("ctp td: query account: %d %s", info.ErrorID, info.ErrorMsg)
+		s.checkSessionLost(info)
 		s.b.signalAccountDone(reqID)
 		return
 	}

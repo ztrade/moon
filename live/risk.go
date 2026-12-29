@@ -1115,6 +1115,12 @@ func (e *LiveEngine) recordStopFromFillLocked(sym *liveSymbol, f Fill, realized 
 	}
 	reason := strings.TrimSpace(f.Reason)
 	explicitStop := strings.Contains(reason, "止损")
+	// A take-profit fill can still realize a loss through slippage or a bad
+	// trigger price. It is not a stop-loss exit and must not start a stop
+	// cooldown or consume the strategy's daily stop budget.
+	if strings.Contains(reason, "止盈") && !explicitStop {
+		return
+	}
 	if !explicitStop && realized >= -1e-9 {
 		return
 	}

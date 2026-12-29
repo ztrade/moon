@@ -40,3 +40,5 @@ func (b *Broker) PlaceOrder(req live.OrderRequest) error {
 }
 func (b *Broker) CancelOrder(clientID string) error { return fmt.Errorf(noCGO) }
 func (b *Broker) Events() <-chan live.BrokerEvent   { return b.events }
+func (b *Broker) Ready() bool                       { return false }
+func (b *Broker) Status() (bool, string)            { return false, "未启用 cgo" }
