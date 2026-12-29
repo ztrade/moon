@@ -585,11 +585,29 @@ func (e *LiveEngine) checkRiskLocked(now time.Time) {
 	}
 }
 
+func symbolLossLimits(risk LiveRisk, key, contract string) (pct, pointsLimit float64) {
+	pct, pointsLimit = risk.MaxLossPct, risk.MaxLossPoints
+	match := func(k string) bool {
+		k = strings.TrimSpace(k)
+		return strings.EqualFold(k, key) || strings.EqualFold(k, contract)
+	}
+	for k, v := range risk.SymbolMaxLossPct {
+		if match(k) {
+			pct = v
+			break
+		}
+	}
+	for k, v := range risk.SymbolMaxLossPoints {
+		if match(k) {
+			pointsLimit = v
+			break
+		}
+	}
+	return pct, pointsLimit
+}
+
 func (e *LiveEngine) checkPositionRiskLocked(now time.Time) {
 	if e.riskTriggered {
-		return
-	}
-	if e.cfg.Risk.MaxLossPct <= 0 && e.cfg.Risk.MaxLossPoints <= 0 {
 		return
 	}
 	acc := e.effectiveAccountLocked()
@@ -597,13 +615,17 @@ func (e *LiveEngine) checkPositionRiskLocked(now time.Time) {
 	if equity <= 0 {
 		equity = acc.InitialBalance
 	}
-	ratioLimit := 0.0
-	if e.cfg.Risk.MaxLossPct > 0 && equity > 0 {
-		ratioLimit = equity * e.cfg.Risk.MaxLossPct
-	}
 	for _, sym := range e.symbols {
 		if sym.pos.TotalQty() == 0 {
 			continue
+		}
+		lossPct, lossPoints := symbolLossLimits(e.cfg.Risk, sym.key, sym.contract)
+		if lossPct <= 0 && lossPoints <= 0 {
+			continue
+		}
+		ratioLimit := 0.0
+		if lossPct > 0 && equity > 0 {
+			ratioLimit = equity * lossPct
 		}
 		last := sym.pos.Last
 		if last <= 0 && sym.hasTick {
@@ -615,7 +637,7 @@ func (e *LiveEngine) checkPositionRiskLocked(now time.Time) {
 		if sym.pos.LongQty > 0 {
 			points := sym.pos.LongAvg - last
 			loss := points * float64(sym.pos.LongQty)
-			if hitLossLimit(points, loss, ratioLimit, e.cfg.Risk) {
+			if hitLossLimit(points, loss, ratioLimit, lossPoints) {
 				if e.triggerPositionExitLocked(sym, Sell, sym.pos.LongQty, "单笔亏损止损", 0) {
 					e.logLocked("warn", "%s 单笔亏损止损：不利 %.4g 点，亏损 %.2f，已超价报单 %d 手",
 						sym.key, points, loss, sym.pos.LongQty)
@@ -625,7 +647,7 @@ func (e *LiveEngine) checkPositionRiskLocked(now time.Time) {
 		if sym.pos.ShortQty > 0 {
 			points := last - sym.pos.ShortAvg
 			loss := points * float64(sym.pos.ShortQty)
-			if hitLossLimit(points, loss, ratioLimit, e.cfg.Risk) {
+			if hitLossLimit(points, loss, ratioLimit, lossPoints) {
 				if e.triggerPositionExitLocked(sym, Buy, sym.pos.ShortQty, "单笔亏损止损", 0) {
 					e.logLocked("warn", "%s 单笔亏损止损：不利 %.4g 点，亏损 %.2f，已超价报单 %d 手",
 						sym.key, points, loss, sym.pos.ShortQty)
@@ -635,8 +657,8 @@ func (e *LiveEngine) checkPositionRiskLocked(now time.Time) {
 	}
 }
 
-func hitLossLimit(points, loss, ratioLimit float64, risk LiveRisk) bool {
-	if risk.MaxLossPoints > 0 && points >= risk.MaxLossPoints {
+func hitLossLimit(points, loss, ratioLimit, pointsLimit float64) bool {
+	if pointsLimit > 0 && points >= pointsLimit {
 		return true
 	}
 	return ratioLimit > 0 && loss >= ratioLimit

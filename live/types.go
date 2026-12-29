@@ -322,8 +322,14 @@ type LiveRisk struct {
 	// MaxPriceDevPct 普通委托价偏离最新价阈值（百分比）；风控/强平不受限。
 	MaxPriceDevPct float64 `json:"max_price_dev_pct"`
 	// MaxLossPct / MaxLossPoints 单持仓方向最大浮亏（占日初权益比例 / 点数）。
+	// 默认 0 表示关闭全局单持仓浮亏止损；可按品种覆盖或只给特定品种开启。
 	MaxLossPct    float64 `json:"max_loss_pct"`
 	MaxLossPoints float64 `json:"max_loss_points"`
+	// SymbolMaxLossPct / SymbolMaxLossPoints 按品种覆盖单持仓浮亏限制。
+	// 键匹配 LiveSymbol.Key 或合约代码（大小写不敏感）；键存在时覆盖全局值，
+	// 值 0 表示该品种关闭对应限制；未列出的品种继续使用全局值。
+	SymbolMaxLossPct    map[string]float64 `json:"symbol_max_loss_pct,omitempty"`
+	SymbolMaxLossPoints map[string]float64 `json:"symbol_max_loss_points,omitempty"`
 	// 止损冷却与单日止损停跑。
 	ManualStopCooldownMin   int `json:"manual_stop_cooldown_min"`
 	StrategyStopCooldownMin int `json:"strategy_stop_cooldown_min"`
