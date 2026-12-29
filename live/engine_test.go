@@ -35,12 +35,13 @@ func (f *liveFakeFeed) Close() error {
 }
 
 type liveFakeBroker struct {
-	mu      sync.Mutex
-	reqs    []OrderRequest
-	cancels []string
-	events  chan BrokerEvent
-	closed  bool
-	onStart func()
+	mu       sync.Mutex
+	reqs     []OrderRequest
+	cancels  []string
+	events   chan BrokerEvent
+	closed   bool
+	onStart  func()
+	placeErr func(OrderRequest) error
 }
 
 func newLiveFakeBroker() *liveFakeBroker {
@@ -63,6 +64,11 @@ func (b *liveFakeBroker) Close() error {
 	return nil
 }
 func (b *liveFakeBroker) PlaceOrder(req OrderRequest) error {
+	if b.placeErr != nil {
+		if err := b.placeErr(req); err != nil {
+			return err
+		}
+	}
 	b.mu.Lock()
 	b.reqs = append(b.reqs, req)
 	b.mu.Unlock()

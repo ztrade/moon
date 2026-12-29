@@ -19,6 +19,7 @@ type lot struct {
 	feeOpen   float64 // 开仓手续费（部分平仓时按比例分摊）
 	openedDay int     // 开仓交易日（判平今/平昨）
 	orderID   string  // 实盘：产生该笔仓位的开仓委托 ID（部分成交合并用）
+	tag       string  // 归属标签（不透明，调用方定义）
 }
 
 // book 持仓簿：多笔持仓按开仓顺序存放，平仓走 FIFO。
@@ -60,7 +61,19 @@ func (b *book) empty() bool { return len(b.long) == 0 && len(b.short) == 0 }
 
 // pos 聚合持仓（净头寸口径，用于策略查询）。
 func (b *book) pos() Position {
-	lg, st := b.lots(1), b.lots(-1)
+	return b.netPos(b.lots(1), b.lots(-1))
+}
+
+// posTag 某个归属标签的净头寸。策略 Context.Position 只暴露默认标签的
+// 仓位，手动/外部仓位不会混进策略看到的持仓。
+func (b *book) posTag(tag string) Position {
+	if tag == tagAll {
+		return b.pos()
+	}
+	return b.netPos(b.lotsByTag(1, tag), b.lotsByTag(-1, tag))
+}
+
+func (b *book) netPos(lg, st float64) Position {
 	switch {
 	case lg > 0 && st > 0:
 		if lg >= st {
@@ -89,29 +102,128 @@ func (b *book) avgPx(dir int) float64 {
 	return sum / n
 }
 
+func (b *book) avgPxByTag(dir int, tag string) float64 {
+	if tag == tagAll {
+		return b.avgPx(dir)
+	}
+	s := b.slice(dir)
+	var n, sum float64
+	for _, l := range *s {
+		if l.tag != tag {
+			continue
+		}
+		n += l.lots
+		sum += l.entryPx * l.lots
+	}
+	if n <= 0 {
+		return 0
+	}
+	return sum / n
+}
+
 // take 从某方向按 FIFO 取走 want 手，返回被取出的笔。
 // 最后一笔可能只取走一部分——剩余的手数留在簿上。
 func (b *book) take(dir int, want float64) []lot {
+	return b.takeTag(dir, want, tagAll)
+}
+
+func (b *book) lotsByTag(dir int, tag string) float64 {
+	if tag == tagAll {
+		return b.lots(dir)
+	}
 	s := b.slice(dir)
-	var out []lot
-	for want > 1e-9 && len(*s) > 0 {
-		l := (*s)[0]
+	var n float64
+	for _, l := range *s {
+		if l.tag == tag {
+			n += l.lots
+		}
+	}
+	return n
+}
+
+// takeTag 按归属标签 FIFO 扣减。标签化平仓不能把数量不足的部分扣到
+// 其他标签上，否则策略平仓会误扣手动/外部仓位。
+func (b *book) takeTag(dir int, want float64, tag string) []lot {
+	return b.takeTagFiltered(dir, want, tag, false, nil)
+}
+
+// removeSelected applies a reduction selected on a projected book. A single
+// opening lot may have been split into two dates during reconciliation.
+func (b *book) removeSelected(dir int, taken []lot) {
+	type lotKey struct {
+		id  int64
+		day int
+	}
+	byLot := make(map[lotKey]float64, len(taken))
+	for _, l := range taken {
+		byLot[lotKey{l.id, l.openedDay}] += l.lots
+	}
+	s := b.slice(dir)
+	kept := (*s)[:0]
+	for _, l := range *s {
+		key := lotKey{l.id, l.openedDay}
+		qty := min(byLot[key], l.lots)
+		byLot[key] -= qty
+		if qty >= l.lots {
+			continue
+		}
+		l.feeOpen *= (l.lots - qty) / l.lots
+		l.lots -= qty
+		kept = append(kept, l)
+	}
+	*s = kept
+}
+
+// takeTagFiltered consumes lots preferring the given tag, optionally falling
+// back to other tags (manual/external closes), and always honoring the
+// allow predicate (for example CloseToday/CloseYesterday date matching).
+func (b *book) takeTagFiltered(dir int, want float64, tag string, fallback bool, allow func(lot) bool) []lot {
+	if allow == nil {
+		allow = func(lot) bool { return true }
+	}
+	if tag == tagAll {
+		s := b.slice(dir)
+		out, _ := takeMatchingLots(s, nil, want, allow)
+		return out
+	}
+	s := b.slice(dir)
+	out, want := takeMatchingLots(s, nil, want, func(l lot) bool {
+		return l.tag == tag && allow(l)
+	})
+	if fallback && want > 1e-9 {
+		out, _ = takeMatchingLots(s, out, want, func(l lot) bool {
+			return l.tag != tag && allow(l)
+		})
+	}
+	return out
+}
+
+func takeMatchingLots(s *[]lot, out []lot, want float64, match func(lot) bool) ([]lot, float64) {
+	if want <= 1e-9 || len(*s) == 0 {
+		return out, want
+	}
+	kept := make([]lot, 0, len(*s))
+	for _, l := range *s {
+		if want <= 1e-9 || !match(l) {
+			kept = append(kept, l)
+			continue
+		}
 		if l.lots <= want+1e-9 {
 			out = append(out, l)
 			want -= l.lots
-			*s = (*s)[1:]
 			continue
 		}
-		// 部分平：拆出一笔
 		part := l
 		part.lots = want
 		part.feeOpen = l.feeOpen * (want / l.lots)
 		out = append(out, part)
-		(*s)[0].lots -= want
-		(*s)[0].feeOpen -= part.feeOpen
+		l.lots -= want
+		l.feeOpen -= part.feeOpen
+		kept = append(kept, l)
 		want = 0
 	}
-	return out
+	*s = kept
+	return out, want
 }
 
 // unrealized 浮盈（按当前价逐笔算，不净额化）。

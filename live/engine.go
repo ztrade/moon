@@ -3,6 +3,7 @@ package live
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -24,56 +25,129 @@ type liveLevels struct {
 	Take float64 `json:"take,omitempty"`
 }
 
+type livePositionSnapshot struct {
+	positions           []BrokerPosition
+	queryAt, responseAt time.Time
+	responseAtExplicit  bool
+	asOf                time.Time
+}
+
+type liveSnapshotAddition struct {
+	Closed             map[int64]float64
+	AsOf               time.Time
+	Lots               []lot
+	Orders             map[string]bool
+	Seq                uint64
+	After              time.Time
+	QueryAt            time.Time
+	ReceivedAt         time.Time
+	ResponseAtExplicit bool
+}
+
+type snapshotClose struct {
+	after, through time.Time
+	dir, day       int
+	lots           []lot
+}
+
 type liveSymbol struct {
-	cfg           LiveSymbol
-	key           string
-	contract      string
-	exchange      string
-	spec          Spec
-	tickSize      float64
-	agg           *liveBarAgg
-	bars          []Bar
-	latest        Tick
-	hasTick       bool
-	lastTickAt    time.Time
-	addedAt       time.Time
-	tickSeq       int64
-	book          book
-	pos           BrokerPosition
-	hasPos        bool
-	levels        liveLevels
-	lastDay       int
-	stateRestored bool
+	cfg                        LiveSymbol
+	key                        string
+	contract                   string
+	exchange                   string
+	spec                       Spec
+	tickSize                   float64
+	agg                        *liveBarAgg
+	bars                       []Bar
+	latest                     Tick
+	hasTick                    bool
+	lastTickAt                 time.Time
+	addedAt                    time.Time
+	tickSeq                    int64
+	lastFillAppliedAt          time.Time
+	positionFills              []livePositionFill
+	positionFillsOverflow      bool
+	overflowOpenLong           int
+	overflowOpenShort          int
+	book                       book
+	pos                        BrokerPosition
+	hasPos                     bool
+	levels                     liveLevels
+	tagLevels                  map[string]liveLevels
+	lastDay                    int
+	stateRestored              bool
+	lastPositionAt             time.Time
+	freezeAsOf                 time.Time
+	snapshotRemoved            []snapshotClose
+	snapshotAdded              map[int][]*liveSnapshotAddition
+	snapshotClosePool          map[int]int
+	snapshotCloseToday         map[int]int
+	snapshotCloseYd            map[int]int
+	snapshotCloseReserveCredit map[int]int
+	snapshotCloseFrozen        [Sell + 1]map[string]int
+	// Lower bound on the freeze to retain when a local order terminates.
+	// A decrease in the aggregate freeze alone cannot identify the canceled order.
+	snapshotExternalFrozen [Sell + 1]int
+}
+
+const tagAll = "\x00all"
+
+type livePositionFill struct {
+	at     time.Time
+	side   Side
+	offset Offset
+	price  float64
+	qty    int
 }
 
 type liveOrderMeta struct {
-	key      string
-	open     bool
-	dir      int
-	stop     float64
-	target   float64
-	intentID int64
-	orderRef string
+	strategyOrder bool
+	key           string
+	open          bool
+	dir           int
+	stop          float64
+	target        float64
+	intentID      int64
+	orderRef      string
+	tag           string
+	fallbackClose bool // manual/external close may consume other tags
+	snapshotSeq   uint64
+	submittedAt   time.Time
+	cancelPending bool
+}
+
+func (m *liveOrderMeta) submittedBy(at time.Time) bool {
+	return m != nil && (at.IsZero() || !m.submittedAt.After(at))
+}
+
+type liveOrderWorking struct {
+	snapshotSeq uint64
+	at          time.Time
 }
 
 type livePendingExit struct {
-	Key         string
-	Symbol      string
-	Side        Side
-	Reason      string
-	StopPrice   float64
-	TriggeredAt time.Time
-	Qty         int
-	Attempts    int
-	FirstPrice  float64
-	LastPrice   float64
-	NextChaseAt time.Time
-	CancelSent  bool
-	CancelAt    time.Time
-	CancelTries int
-	Failed      bool
-	ForceChase  bool
-	FlatSince   time.Time
+	Key             string
+	Symbol          string
+	Side            Side
+	Reason          string
+	Tag             string
+	StopPrice       float64
+	TriggeredAt     time.Time
+	Qty             int
+	Initial         int
+	Remaining       int
+	WaitForCloseQty bool // retry the unsubmitted quantity as lots become available
+	OrderIDs        []string
+	Attempts        int
+	FirstPrice      float64
+	LastPrice       float64
+	NextChaseAt     time.Time
+	CancelSent      bool
+	CancelAt        time.Time
+	CancelTries     int
+	Failed          bool
+	ForceChase      bool
+	FlatSince       time.Time
 }
 
 type liveStopRisk struct {
@@ -96,6 +170,11 @@ func newLiveStopRisk(day int) *liveStopRisk {
 		seenFills:        make(map[string]bool),
 		lastEvent:        make(map[string]time.Time),
 	}
+}
+
+type liveStartup struct {
+	done chan struct{}
+	err  error
 }
 
 // LiveEngine 实盘引擎：接收实时行情合成 bar、驱动同一个 Strategy、把
@@ -146,22 +225,31 @@ type LiveEngine struct {
 	reduceOnly      bool
 	stopRisk        *liveStopRisk
 
-	logs       []LogEntry
-	signals    []LiveSignal
-	lastSignal map[string]string
-	restored   map[string]livePersistedSymbol
-	lastState  []byte
-	stateDirty bool
-	feedIssues map[string]*FeedIssue
-	feedOutage *FeedIssue
+	logs                 []LogEntry
+	signals              []LiveSignal
+	lastSignal           map[string]string
+	restored             map[string]livePersistedSymbol
+	awaitRestoreBaseline bool
+	lastState            []byte
+	stateDirty           bool
+	feedIssues           map[string]*FeedIssue
+	feedOutage           *FeedIssue
 
-	appliedFills     map[string]bool
-	lastPositions    []BrokerPosition
-	seenPositions    bool
-	seenAccount      bool
-	ready            bool
-	readyAt          time.Time
-	feedHealthySince time.Time
+	appliedFills         map[string]bool
+	previousFills        map[string]bool
+	previousFillDay      int
+	orderFillQty         map[string]int
+	orderBookApplied     map[string]int
+	orderPosApplied      map[string]int
+	orderWorking         map[string]liveOrderWorking
+	snapshotSeq          uint64
+	lastPositionQueryAt  time.Time
+	lastPositionSnapshot livePositionSnapshot
+	seenPositions        bool
+	seenAccount          bool
+	ready                bool
+	readyAt              time.Time
+	feedHealthySince     time.Time
 
 	events chan LiveEvent
 
@@ -169,6 +257,7 @@ type LiveEngine struct {
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
 	started   bool
+	starting  *liveStartup
 	closeOnce sync.Once
 }
 
@@ -220,25 +309,29 @@ func NewLive(s Strategy, cfg LiveConfig) (*LiveEngine, error) {
 	}
 
 	e := &LiveEngine{
-		str:             s,
-		cfg:             cfg,
-		symbols:         make(map[string]*liveSymbol, len(cfg.Symbols)),
-		byContract:      make(map[string]*liveSymbol, len(cfg.Symbols)),
-		span:            cfg.BarSeconds,
-		strategyID:      s.Name(),
-		cash:            cfg.InitEquity,
-		orderMeta:       make(map[string]*liveOrderMeta),
-		intentClients:   make(map[int64][]string),
-		pendingExits:    make(map[string]*livePendingExit),
-		orderMisses:     make(map[string]int),
-		riskExitAt:      make(map[string]time.Time),
-		appliedFills:    make(map[string]bool),
-		feedIssues:      make(map[string]*FeedIssue),
-		strategyEnabled: true,
-		reduceOnly:      cfg.Risk.ReduceOnly,
-		stopRisk:        newLiveStopRisk(0),
-		lastSignal:      make(map[string]string),
-		events:          make(chan LiveEvent, liveEventBuffer),
+		str:              s,
+		cfg:              cfg,
+		symbols:          make(map[string]*liveSymbol, len(cfg.Symbols)),
+		byContract:       make(map[string]*liveSymbol, len(cfg.Symbols)),
+		span:             cfg.BarSeconds,
+		strategyID:       s.Name(),
+		cash:             cfg.InitEquity,
+		orderMeta:        make(map[string]*liveOrderMeta),
+		intentClients:    make(map[int64][]string),
+		pendingExits:     make(map[string]*livePendingExit),
+		orderMisses:      make(map[string]int),
+		riskExitAt:       make(map[string]time.Time),
+		appliedFills:     make(map[string]bool),
+		orderFillQty:     make(map[string]int),
+		orderBookApplied: make(map[string]int),
+		orderPosApplied:  make(map[string]int),
+		orderWorking:     make(map[string]liveOrderWorking),
+		feedIssues:       make(map[string]*FeedIssue),
+		strategyEnabled:  true,
+		reduceOnly:       cfg.Risk.ReduceOnly,
+		stopRisk:         newLiveStopRisk(0),
+		lastSignal:       make(map[string]string),
+		events:           make(chan LiveEvent, liveEventBuffer),
 	}
 	e.account = Account{
 		InitialBalance: cfg.InitEquity,
@@ -376,6 +469,9 @@ func (e *LiveEngine) AddSymbols(symbols []LiveSymbol) error {
 	contracts := make([]string, 0, len(pending))
 	for _, sym := range pending {
 		up := strings.ToUpper(sym.contract)
+		if feed, ok := e.cfg.Feed.(interface{ RegisterLiveSymbol(LiveSymbol) }); ok {
+			feed.RegisterLiveSymbol(sym.cfg)
+		}
 		e.symbols[sym.key] = sym
 		e.byContract[up] = sym
 		e.codes = append(e.codes, sym.key)
@@ -388,8 +484,8 @@ func (e *LiveEngine) AddSymbols(symbols []LiveSymbol) error {
 	for _, sym := range pending {
 		e.logLocked("info", "新增合约：%s (%s)", sym.key, sym.contract)
 	}
-	if e.seenPositions && len(e.lastPositions) > 0 {
-		e.applyPositionsLocked(e.lastPositions)
+	if e.seenPositions && len(e.lastPositionSnapshot.positions) > 0 {
+		e.syncPositionsLocked(e.lastPositionSnapshot, true)
 	}
 	if e.ready {
 		if sub, ok := e.cfg.Feed.(FeedSubscriber); ok {
@@ -477,8 +573,17 @@ func (e *LiveEngine) SetStrategyEnabled(on bool) {
 // 避免对账完成前按空持仓/初始权益计算手数和风控；未实现 SyncBroker 的
 // 柜台也必须先推送首次 EventPositions 与 EventAccount。启动失败会复位
 // started 状态，允许使用同一引擎重试。
-func (e *LiveEngine) Start(ctx context.Context) error {
+func (e *LiveEngine) Start(ctx context.Context) (err error) {
 	e.mu.Lock()
+	if attempt := e.starting; attempt != nil {
+		e.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-attempt.done:
+			return attempt.err
+		}
+	}
 	if e.started {
 		e.mu.Unlock()
 		return nil
@@ -489,6 +594,15 @@ func (e *LiveEngine) Start(ctx context.Context) error {
 		e.ctx, e.cancel = context.WithCancel(ctx)
 	}
 	engCtx := e.ctx
+	attempt := &liveStartup{done: make(chan struct{})}
+	e.starting = attempt
+	defer func() {
+		e.mu.Lock()
+		attempt.err = err
+		e.starting = nil
+		close(attempt.done)
+		e.mu.Unlock()
+	}()
 	e.started = true
 	e.ready = false
 	e.mu.Unlock()
@@ -522,26 +636,34 @@ func (e *LiveEngine) Start(ctx context.Context) error {
 		fail()
 		return err
 	}
+	e.mu.Lock()
 	if sub, ok := e.cfg.Feed.(FeedSubscriber); ok {
-		contracts := make([]string, 0, len(e.codes))
-		e.mu.Lock()
-		for _, code := range e.codes {
-			contracts = append(contracts, e.symbols[code].contract)
-		}
-		e.mu.Unlock()
-		if err := sub.Subscribe(contracts); err != nil {
-			e.mu.Lock()
-			e.logLocked("warn", "订阅行情失败：%v", err)
-			if _, hasEvents := e.cfg.Feed.(FeedEventSource); !hasEvents {
-				for _, code := range e.codes {
-					e.recordFeedFailureLocked(e.symbols[code], err.Error(), time.Now())
+		subscribed := make(map[string]bool)
+		for {
+			var contracts []string
+			for _, code := range e.codes {
+				if !subscribed[code] {
+					subscribed[code] = true
+					contracts = append(contracts, e.symbols[code].contract)
 				}
 			}
+			if len(contracts) == 0 {
+				break
+			}
 			e.mu.Unlock()
+			if err := sub.Subscribe(contracts); err != nil {
+				e.mu.Lock()
+				e.logLocked("warn", "订阅行情失败：%v", err)
+				if _, hasEvents := e.cfg.Feed.(FeedEventSource); !hasEvents {
+					for _, contract := range contracts {
+						e.recordFeedFailureLocked(e.byContract[strings.ToUpper(contract)], err.Error(), time.Now())
+					}
+				}
+				e.mu.Unlock()
+			}
+			e.mu.Lock()
 		}
 	}
-
-	e.mu.Lock()
 	now := time.Now()
 	e.ready = true
 	e.readyAt = now
@@ -591,7 +713,7 @@ func (e *LiveEngine) waitBrokerSync(ctx context.Context, brokerCh <-chan BrokerE
 				select {
 				case ev, ok := <-brokerCh:
 					if !ok {
-						return nil
+						return fmt.Errorf("交易事件通道已关闭")
 					}
 					e.handleBrokerEvent(ev)
 				default:
@@ -609,9 +731,6 @@ func (e *LiveEngine) waitBrokerSync(ctx context.Context, brokerCh <-chan BrokerE
 			syncDone = true
 		case ev, ok := <-brokerCh:
 			if !ok {
-				if syncDone && e.bootstrapReady() {
-					return nil
-				}
 				return fmt.Errorf("moon: 交易通道在初始持仓/资金对账完成前关闭")
 			}
 			e.handleBrokerEvent(ev)
@@ -630,7 +749,10 @@ func (e *LiveEngine) loadHistory(ctx context.Context) {
 	if e.cfg.History == nil {
 		return
 	}
-	for _, code := range e.codes {
+	e.mu.Lock()
+	codes := slices.Clone(e.codes)
+	e.mu.Unlock()
+	for _, code := range codes {
 		e.mu.Lock()
 		sym := e.symbols[code]
 		has := len(sym.bars) > 0
@@ -696,8 +818,13 @@ func (e *LiveEngine) loop(tickCh <-chan Tick, brokerCh <-chan BrokerEvent, feedE
 			e.handleTick(t)
 		case ev, ok := <-brokerCh:
 			if !ok {
-				brokerCh = nil
-				continue
+				e.mu.Lock()
+				e.ready = false
+				e.strategyEnabled = false
+				e.reduceOnly = true
+				e.logLocked("error", "交易事件通道已关闭，停止实盘引擎")
+				e.mu.Unlock()
+				return
 			}
 			e.handleBrokerEvent(ev)
 		case fe, ok := <-feedEvCh:
@@ -788,6 +915,9 @@ func (e *LiveEngine) handleTick(raw Tick) {
 	if sym == nil {
 		return
 	}
+	if sym.hasTick && t.Ts < sym.latest.Ts {
+		return
+	}
 	if t.Symbol == "" || strings.EqualFold(t.Symbol, sym.key) {
 		t.Symbol = sym.contract
 	}
@@ -833,6 +963,8 @@ func (e *LiveEngine) handleTick(raw Tick) {
 func (e *LiveEngine) appendBarLocked(sym *liveSymbol, b Bar) {
 	n := len(sym.bars)
 	if n > 0 && sym.bars[n-1].Start == b.Start {
+		// Earlier strategy contexts may still read this version of the bar.
+		sym.bars = slices.Clone(sym.bars)
 		sym.bars[n-1] = b
 		return
 	}
@@ -849,13 +981,30 @@ func (e *LiveEngine) rollDayLocked(day int) {
 	if e.tradingDayNum == 0 {
 		e.tradingDayNum = day
 		e.stopRisk.day = day
-		return
-	}
-	if day > e.tradingDayNum {
+	} else if day > e.tradingDayNum {
 		old := e.tradingDayNum
+		e.previousFillDay = old
+		e.previousFills = e.appliedFills
+		e.appliedFills = make(map[string]bool)
 		e.tradingDayNum = day
 		e.stopRisk = newLiveStopRisk(day)
+		e.stateDirty = true
 		e.logLocked("info", "新交易日 %d（原 %d）：止损冷却与策略单日止损次数已重置", day, old)
+	}
+	// Positions seeded from the broker before the first tick have openedDay
+	// unknown (0). Bind them to the first known trading day so they naturally
+	// age into yesterday on the next trading day instead of staying "today"
+	// forever.
+	for _, sym := range e.symbols {
+		for _, dir := range []int{1, -1} {
+			s := sym.book.slice(dir)
+			for i := range *s {
+				if (*s)[i].lots > 1e-9 && (*s)[i].openedDay == 0 {
+					(*s)[i].openedDay = day
+					e.stateDirty = true
+				}
+			}
+		}
 	}
 }
 
@@ -893,10 +1042,17 @@ func (e *LiveEngine) runStrategyLocked(sym *liveSymbol, tick *Tick, isBar bool, 
 	if !e.strategyEnabled || e.feedOutage != nil {
 		return
 	}
-	ctx := &liveContext{e: e, sym: sym, tick: tick, bar: isBar}
+	ctx := &liveContext{e: e, sym: sym, bars: sym.bars}
+	ctx.histories = make([]liveContextHistory, 0, len(e.codes))
+	for _, code := range e.codes {
+		s := e.symbols[code]
+		ctx.histories = append(ctx.histories, liveContextHistory{key: s.key, contract: s.contract, bars: s.bars, position: s.book.posTag(e.defaultOrderTag())})
+	}
 	if isBar {
 		ctx.now = closed.Start
 	} else if tick != nil {
+		tickCopy := *tick
+		ctx.tick = &tickCopy
 		ctx.now = int64(tick.Ts) / e.span * e.span
 	}
 	func() {

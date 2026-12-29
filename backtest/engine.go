@@ -3,6 +3,7 @@ package backtest
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 )
 
@@ -115,7 +116,16 @@ type engine struct {
 	lastTickTs int64
 	// lastTick 最后一笔已处理的完整行情（含盘口）：结束强平用它成交。
 	// 只按最新价兜底会让 fillDir 无从吃盘口，点差与盘口冲击被系统性低估。
-	lastTick Tick
+	// 必须保存值拷贝：数据源可能复用底层 tick 缓冲区（lastTick 不能指向切片元素）。
+	lastTick     *Tick
+	lastTickCopy Tick
+	// 每次回调分配独立上下文与行情副本，策略保存 Context/Tick 指针后
+	// 在后续回调里读取旧视图不会被新数据覆盖。
+	// skipTick 为真时策略显式声明 OnTick 为空操作，逐 tick 省掉回调与上下文构造。
+	skipTick bool
+	// 最近一次解析过的交易日，避免逐 tick 重复解析同一个 "YYYYMMDD"。
+	dayCacheStr string
+	dayCacheVal int
 	// tailCross 尾段行情逐次跨入新交易日的采样（时间顺序）：Day = 跨入前的交易日，
 	// Eq = 切换那一刻的权益。尾段连续跨过多个交易日时每条都要留——
 	// 只留最后一次会把中间交易日的收益并掉，日数与风险指标失真。
@@ -175,8 +185,22 @@ func Run(s Strategy, cfg Config) (*Result, error) {
 	if s == nil {
 		return nil, fmt.Errorf("moon: nil strategy")
 	}
+	// Keep overlapping windows for tick execution, including partial boundary bars.
+	span := cfg.BarSeconds
+	if span <= 0 {
+		span = 60
+	}
+	for len(cfg.Bars) > 0 && cfg.From > 0 && cfg.Bars[0].Start+span <= cfg.From {
+		cfg.Bars = cfg.Bars[1:]
+	}
+	for len(cfg.Bars) > 0 && cfg.To > 0 && cfg.Bars[len(cfg.Bars)-1].Start >= cfg.To {
+		cfg.Bars = cfg.Bars[:len(cfg.Bars)-1]
+	}
 	if len(cfg.Bars) == 0 {
 		return nil, fmt.Errorf("moon: empty bars")
+	}
+	if (cfg.From > cfg.Bars[0].Start) || (cfg.To > 0 && cfg.To < cfg.Bars[len(cfg.Bars)-1].Start+span) {
+		cfg.Bars = slices.Clone(cfg.Bars)
 	}
 	if cfg.InitEquity <= 0 {
 		return nil, fmt.Errorf("moon: InitEquity must be > 0")
@@ -252,6 +276,9 @@ func Run(s Strategy, cfg Config) (*Result, error) {
 	// Contract 为空时只用品种默认值（主力连续回测的常态），按月份分化的费率不生效。
 	e := &engine{cfg: cfg, str: s, cash: cfg.InitEquity, tk: -1,
 		baseSpec: cfg.Spec, contract: contract, spec: cfg.Spec.Effective(contract)}
+	if x, ok := s.(interface{ SkipOnTick() bool }); ok {
+		e.skipTick = x.SkipOnTick()
+	}
 	e.spec = e.specFor(contract)
 	e.adjust = newRollAdjust(cfg.AdjustMode, contract)
 	e.equity = make([]float64, len(cfg.Bars))
@@ -295,8 +322,8 @@ func Run(s Strategy, cfg Config) (*Result, error) {
 	// 品种或大手数尤其明显）。条件是最后一笔行情不早于末根 bar 的起点——
 	// 更早的 tick 属于数据源与 bar 不一致的情形，仍按末根收盘兜底。
 	closeTick := Tick{Last: e.curPx}
-	if e.lastTick.Last > 0 && e.lastTickTs >= cfg.Bars[last].Start {
-		closeTick = e.lastTick
+	if e.lastTick != nil && e.lastTick.Last > 0 && e.lastTickTs >= cfg.Bars[last].Start {
+		closeTick = *e.lastTick
 	}
 	if !e.book.empty() {
 		e.closeAll(last, closeTick, ExitEnd)
@@ -333,25 +360,25 @@ func Run(s Strategy, cfg Config) (*Result, error) {
 // 再装下一根 bar 的行情。空 bar（该时段没有 tick）会被跳过但仍然收 bar。
 //
 // 这是主循环的唯一数据来源——外层不再有「遍历 bar」这一层。
-func (e *engine) nextTick() (Tick, int, bool) {
+func (e *engine) nextTick() (*Tick, int, bool) {
 	for {
 		// 数据源已失败：立刻中止。不能继续把剩余 bar 走完——
 		// 那会以「无 tick」的姿态触发缺口兜底平仓、并继续回调 OnBar，
 		// 策略拿着根本没撮合过的行情做决策、产生副作用，最后结果又被丢弃。
 		if e.fatal != nil {
-			return Tick{}, 0, false
+			return nil, 0, false
 		}
 		// 空窗行情先于相邻 bar 窗口的行情消费：时间上它更早，
 		// 限价单撮合、止损止盈、OnTick 都必须先看到它。
 		if e.gi < len(e.gbuf) {
-			t := e.gbuf[e.gi]
+			t := &e.gbuf[e.gi]
 			e.gi++
 			e.inGap = true
 			return t, e.tk, true
 		}
 		e.inGap = false
 		if e.ti < len(e.tbuf) {
-			t := e.tbuf[e.ti]
+			t := &e.tbuf[e.ti]
 			e.ti++
 			return t, e.tk, true
 		}
@@ -375,9 +402,24 @@ func (e *engine) nextTick() (Tick, int, bool) {
 					}
 				}
 			}
-			return Tick{}, 0, false
+			return nil, 0, false
 		}
 		e.tbuf = e.ticksOf(e.tk)
+		bar := &e.cfg.Bars[e.tk]
+		if bar.Start < e.cfg.From || (e.cfg.To > 0 && bar.Start+e.barSpan() > e.cfg.To) {
+			// Replace the input full-window OHLC before exposing a clipped window.
+			clipped := AggregateTicks(e.tbuf, e.barSpan())
+			if len(clipped) > 0 {
+				b := clipped[len(clipped)-1]
+				bar.Open, bar.High, bar.Low, bar.Close, bar.Volume = b.Open, b.High, b.Low, b.Close, b.Volume
+			} else {
+				px := e.curPx
+				if len(e.tbuf) > 0 {
+					px = e.tbuf[len(e.tbuf)-1].Last
+				}
+				bar.Open, bar.High, bar.Low, bar.Close, bar.Volume = px, px, px, px, 0
+			}
+		}
 		e.ti = 0
 		// 拉空窗行情（数据源已失败时不再多调，fatal 已置位、循环顶部会中止）：
 		//   中段：上一根 bar 窗口结束到这一根起点之间
@@ -385,42 +427,52 @@ func (e *engine) nextTick() (Tick, int, bool) {
 		// 这些时段的 tick 不参与 OHLC（无成交量），但仍可能推动价格穿越
 		// 限价/止损/止盈——跳过它们等于凭空多活一段。取数范围同样裁剪到区间内。
 		e.gbuf, e.gi = nil, 0
-		if e.fatal == nil {
+		if e.fatal == nil && (e.tk > 0 || e.cfg.From > 0) {
+			origin := e.cfg.Bars[e.tk].Start
+			gapStart := e.cfg.From
 			if e.tk > 0 {
-				origin := e.cfg.Bars[e.tk-1].Start + e.barSpan()
-				from, to := e.clampRange(origin, e.cfg.Bars[e.tk].Start)
-				if to > from {
-					e.gbuf = e.ticksOfRange(from, to)
-					e.gapOrigin = origin
-				}
-			} else if e.cfg.From > 0 {
-				from, to := e.clampRange(e.cfg.From, e.cfg.Bars[0].Start)
-				if to > from {
-					e.gbuf = e.ticksOfRange(from, to)
-					e.gapOrigin = e.cfg.Bars[0].Start
-				}
+				origin = e.cfg.Bars[e.tk-1].Start + e.barSpan()
+				gapStart = origin
+			}
+			from, to := e.clampRange(gapStart, e.cfg.Bars[e.tk].Start)
+			if to > from {
+				// The next query may reuse the feed's bar tick buffer.
+				e.tbuf = slices.Clone(e.tbuf)
+				e.gbuf = e.ticksOfRange(from, to)
+				e.gapOrigin = origin
 			}
 		}
 	}
 }
 
 // handleTick 处理一笔行情：执行上一笔留下的委托 → 出场判定 → 回调 OnTick。
-func (e *engine) handleTick(t Tick, k int) {
+func (e *engine) tickTradingDay(t *Tick) int {
+	if s := t.TradingDay; s != "" {
+		if s == e.dayCacheStr && e.dayCacheVal != 0 {
+			return e.dayCacheVal
+		}
+		d := parseTradingDay(s)
+		if d != 0 {
+			e.dayCacheStr, e.dayCacheVal = s, d
+			return d
+		}
+		// 非空但无法解析的交易日（如脏数据）不能缓存 0 并直接返回；
+		// 继续用 tick 时间戳兜底，否则尾段跨日采样会失去交易日。
+		if e.dayCacheStr == s {
+			e.dayCacheStr, e.dayCacheVal = "", 0
+		}
+	}
+	return TradingDay(int64(t.Ts))
+}
+
+func (e *engine) handleTick(t *Tick, k int) {
 	// 交易日切换检测必须在 curPx/curDay 更新之前：切换前的权益按**上一笔行情**
 	// 估值（curPx 还没被本笔覆盖），归入上一交易日。尾段行情跨日但不产生新 bar
 	// 时，这些采样就是逐日切开收益的唯一依据。
-	if e.curDay != 0 {
-		d := 0
-		if t.TradingDay != "" {
-			d = parseTradingDay(t.TradingDay)
-		}
-		if d == 0 {
-			d = TradingDay(int64(t.Ts))
-		}
-		if d != e.curDay && e.curPx > 0 {
-			if k >= len(e.cfg.Bars) {
-				e.tailCross = append(e.tailCross, DailyCross{Day: e.curDay, Eq: e.equityAt(e.curPx)})
-			}
+	day := e.tickTradingDay(t)
+	if e.curDay != 0 && day != e.curDay && e.curPx > 0 {
+		if k >= len(e.cfg.Bars) {
+			e.tailCross = append(e.tailCross, DailyCross{Day: e.curDay, Eq: e.equityAt(e.curPx)})
 		}
 	}
 	// 换月：在更新到新合约行情之前，先用旧合约最后一笔行情处理旧持仓与挂单。
@@ -429,12 +481,7 @@ func (e *engine) handleTick(t Tick, k int) {
 	e.cur = k
 	e.curTs = int64(t.Ts)
 	e.curPx = t.Last
-	if t.TradingDay != "" {
-		e.curDay = parseTradingDay(t.TradingDay)
-	}
-	if e.curDay == 0 {
-		e.curDay = TradingDay(int64(t.Ts))
-	}
+	e.curDay = day
 	if !e.inGap {
 		// 空窗行情不属于下一根 bar 的窗口，不能算作它「收到过行情」：
 		// bar 自身仍可能没有 tick，缺口兜底（High/Low 判出场）要照常生效。
@@ -447,11 +494,20 @@ func (e *engine) handleTick(t Tick, k int) {
 	}
 	// 先撮合，再判出场。**不能**因为本笔有开仓成交就跳过整段出场判定——
 	// 那样已有的其它笔会漏掉止损/止盈。刚建仓的那一笔由 lot.born 单独排除。
-	e.execOrders(k, t)
-	e.checkExitTick(k, t)
-	e.str.OnTick(&ctxImpl{e: e, k: k, tick: &t, now: e.tickNow(int64(t.Ts))})
+	if len(e.pend) > 0 {
+		e.execOrders(k, *t)
+	}
+	if !e.book.empty() {
+		e.checkExitTick(k, *t)
+	}
 	e.lastTickTs = int64(t.Ts)
-	e.lastTick = t
+	e.lastTickCopy = *t
+	e.lastTick = &e.lastTickCopy
+	if !e.skipTick {
+		tickCopy := *t
+		ctx := ctxImpl{e: e, position: e.pos, k: k, tick: &tickCopy, now: e.tickNow(int64(t.Ts)), contract: e.contract, adjust: e.adjust}
+		e.str.OnTick(&ctx)
+	}
 	e.curTs = 0
 }
 
@@ -478,12 +534,19 @@ func (e *engine) closeBar(k int) {
 	e.curPx = e.cfg.Bars[k].Close
 	// 这根 bar 一笔行情都没有（数据缺口）：用 High/Low 兜底判一次出场。
 	// 实盘中止损单挂在交易所，缺行情也照样会成交——静默漏掉等于凭空多活一段。
-	if !e.barHadTick && !e.book.empty() {
+	b := e.cfg.Bars[k]
+	partialStart := e.cfg.From > b.Start
+	partialEnd := e.cfg.To > 0 && e.cfg.To < b.Start+e.barSpan()
+	if !partialStart && !partialEnd && !e.barHadTick && !e.book.empty() {
 		e.exitOnBarGap(k)
 	}
 	e.barHadTick = false
 	e.equity[k] = e.markEquity(k)
-	e.str.OnBar(&ctxImpl{e: e, k: k, bar: true})
+	if partialEnd || (partialStart && b.Volume <= 0) {
+		return
+	}
+	barCtx := ctxImpl{e: e, position: e.pos, k: k, bar: true, contract: e.contract, adjust: e.adjust}
+	e.str.OnBar(&barCtx)
 }
 
 // execOrders 每个 tick 遍历整个委托队列：**一笔行情可以成交多张**。

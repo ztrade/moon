@@ -1,0 +1,23 @@
+{
+  "note": "示例：用 -spec 覆盖/新增品种规格；带 contracts/month 的规则需配合 -contract 生效",
+  "specs": [
+    {
+      "code": "demo",
+      "exchange": "DCE",
+      "mult": 10,
+      "marginRate": 10,
+      "feeOpen": 1,
+      "feeClose": 1,
+      "feeToday": 0,
+      "nightEnd": 0,
+      "rules": [
+        {
+          "contracts": ["demo2609"],
+          "feeOpen": 2,
+          "feeClose": 2,
+          "feeToday": 2
+        }
+      ]
+    }
+  ]
+}

@@ -125,6 +125,9 @@ func cloneRollSchedule(s *RollSchedule) *RollSchedule {
 
 // normalizeRollSchedule 做加载后的规范化（只改持久化无关的大小写/空白）。
 func normalizeRollSchedule(s *RollSchedule) {
+	if s.Version == 0 {
+		s.Version = 1
+	}
 	s.Symbol = strings.ToLower(strings.TrimSpace(s.Symbol))
 	s.Initial = strings.TrimSpace(s.Initial)
 	s.Rule = strings.TrimSpace(s.Rule)
@@ -145,10 +148,7 @@ func (s *RollSchedule) Validate() error {
 	if s == nil {
 		return fmt.Errorf("moon: nil roll schedule")
 	}
-	if s.Version == 0 {
-		s.Version = 1
-	}
-	if s.Version != 1 {
+	if s.Version != 0 && s.Version != 1 {
 		return fmt.Errorf("moon: roll schedule version %d 不支持（当前只支持 1）", s.Version)
 	}
 	if s.Symbol == "" {

@@ -1,0 +1,10 @@
+{
+  "Replace": {
+    "live/review_previous_test.go": "doc/go-review-20261229/testdata/previous_test.go",
+    "live/review_live_test.go": "doc/go-review-20261229/testdata/live_test.go",
+    "backtest/review_backtest_test.go": "doc/go-review-20261229/testdata/backtest_test.go",
+    "live/ctp/review_ctp_test.go": "doc/go-review-20261229/testdata/ctp_test.go",
+    "live/runner/review_runner_test.go": "doc/go-review-20261229/testdata/runner_test.go",
+    "live/history/review_history_test.go": "doc/go-review-20261229/testdata/history_test.go"
+  }
+}

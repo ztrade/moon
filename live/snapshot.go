@@ -74,12 +74,15 @@ func (e *LiveEngine) Snapshot() LiveSnapshot {
 		if p.Multiplier <= 0 {
 			p.Multiplier = sym.spec.Mult
 		}
-		p.StopPrice = sym.levels.Stop
-		p.TakePrice = sym.levels.Take
-		if p.TotalQty() > 0 || p.LongFrozen > 0 || p.ShortFrozen > 0 {
+		lv := e.displayLevelsLocked(sym)
+		p.StopPrice = lv.Stop
+		p.TakePrice = lv.Take
+		if p.UnconfirmedLong+p.UnconfirmedShort > 0 || p.TotalQty() > 0 || p.LongFrozen > 0 || p.ShortFrozen > 0 {
 			snap.Positions = append(snap.Positions, p)
 		}
+		snap.PositionTags = append(snap.PositionTags, e.tagPositionSnapshotLocked(sym)...)
 		if pos := sym.book.pos(); !pos.IsZero() {
+
 			snap.NetPositions = append(snap.NetPositions, LiveNetPosition{
 				Key: code, Symbol: sym.contract, Dir: pos.Dir, Lots: pos.Lots,
 			})

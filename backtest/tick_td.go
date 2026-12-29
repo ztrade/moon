@@ -147,6 +147,9 @@ func newTDFeed(baseURL, user, pass, symbol string, mult float64,
 	if err != nil {
 		return nil, err
 	}
+	// 批量共享回测时多个策略会同时拉不同交易日；限制连接数，避免把
+	// taosadapter 的连接/查询并发打满后收到 connection reset。
+	db.SetMaxOpenConns(32)
 	f := &TDFeed{
 		db:           db,
 		symbol:       strings.ToLower(strings.TrimSpace(symbol)),
@@ -376,13 +379,28 @@ func tickRange(ts []Tick, from, to int64) []Tick {
 // 同时把后面 prefetchDays 天也丢给后台并发加载——引擎按天顺序推进，
 // 等它走到下一天时数据通常已就绪，串行调用因此能吃满多核。
 func (f *TDFeed) loadDay(contract string, day int64) ([]Tick, error) {
-	f.wmu.Lock()
-	e := f.ensureLocked(contract, day)
-	f.prefetchLocked(contract, day)
-	f.evictLocked(day)
-	f.wmu.Unlock()
-	<-e.done
-	return e.ts, e.err
+	k := dayKey{contract: contract, day: day}
+	var lastErr error
+	for attempt := 0; attempt < 4; attempt++ {
+		f.wmu.Lock()
+		e := f.ensureLocked(contract, day)
+		f.prefetchLocked(contract, day)
+		f.evictLocked(day)
+		f.wmu.Unlock()
+		<-e.done
+		if e.err == nil {
+			return e.ts, nil
+		}
+		lastErr = e.err
+		// 清掉失败的缓存项，避免后续策略一直命中同一个错误。
+		f.wmu.Lock()
+		if cur, ok := f.win[k]; ok && cur == e {
+			delete(f.win, k)
+		}
+		f.wmu.Unlock()
+		time.Sleep(time.Duration(attempt+1) * 100 * time.Millisecond)
+	}
+	return nil, lastErr
 }
 
 // ensureLocked 取或建某合约某天的加载任务（调用方必须持有 wmu）。

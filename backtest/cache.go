@@ -1,6 +1,7 @@
 package backtest
 
 import (
+	"crypto/sha256"
 	"encoding/csv"
 	"fmt"
 	"os"
@@ -76,11 +77,12 @@ func saveBarsFile(path string, bars []Bar) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	f, err := os.Create(tmp)
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
 	if err != nil {
 		return err
 	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
 	w := csv.NewWriter(f)
 	_ = w.Write([]string{"start", "open", "high", "low", "close", "volume", "tradingDay", "contract"})
 	for _, b := range bars {
@@ -111,6 +113,17 @@ func (f *TDFeed) BarsCached(cacheDir, symbol string, from, to, period int64) (ba
 	rollID := f.RollScheduleID()
 	path := ""
 	if cacheDir != "" {
+		if f.schedule != nil && f.multFor != nil {
+			segments, err := f.schedule.Segments(from, to)
+			if err != nil {
+				return nil, false, err
+			}
+			h := sha256.New()
+			for _, seg := range segments {
+				fmt.Fprintf(h, "%s=%g\n", seg.Contract, f.multOf(seg.Contract))
+			}
+			rollID += fmt.Sprintf("-%x", h.Sum(nil)[:12])
+		}
 		path = barsCachePathRoll(cacheDir, symbol, period, from, to, f.mult, rollID)
 		if b, e := loadBarsFile(path); e == nil && len(b) > 0 {
 			return b, true, nil

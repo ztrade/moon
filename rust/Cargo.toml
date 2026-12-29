@@ -1,0 +1,20 @@
+[package]
+name = "moon"
+version = "0.1.0"
+edition = "2021"
+description = "moon futures trading kernel (Rust implementation)"
+license = "GPL-3.0-or-later"
+build = "build.rs"
+
+[lib]
+name = "moon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "moon_runner"
+path = "src/bin/moon_runner.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

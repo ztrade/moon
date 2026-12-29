@@ -25,7 +25,7 @@ moon 只描述「市场怎么运作」，盯盘、信号、下单这些属于上
 
 | 原则 | 实现 |
 |---|---|
-| **as-of 硬约束** | `Context` 只提供 `History(n)`（右端恒为当前 bar），不暴露任何能取到未来数据的 API |
+| **as-of 硬约束** | `Context` 只提供 `History(n)`（右端恒为当前 bar），不暴露任何能取到未来数据的 API；每次回调的 `Context` 与 `Tick` 视图相互独立，保存旧引用不会被后续行情改写 |
 | **tick 单一数据源** | bar 由 tick 现合成（`AggregateTicks`），撮合用真实盘口价；bar 与 tick 不存在数据源差异 |
 | **成交可执行** | 信号在 bar k 收盘，成交在 bar k+1 第一条 tick 的盘口价 |
 | **悲观优先** | 同一时刻同时触及止损止盈，先记止损；跳空按更差价格成交 |
@@ -214,18 +214,31 @@ eng, err := moon.NewLive(strat, moon.LiveConfig{
   交易日/负增量重置）实时合成；`History` 只含已收盘 bar。
 - `Context.Enter/EnterLimit/ExitPart/ExitAll/Cancel/SetStops` 会转成真实委托；
   手数仍按 `RiskMoney` / `MaxLots` / `MarginCapPct` 计算，价格统一为每手名义价。
+- `LiveConfig.DefaultTag` / `ExternalTag` 定义不透明归属标签：策略动作、手动/外部
+  委托和柜台补出的持仓按标签隔离 lot、止损止盈、可平量、触发平仓归属与止损冷却；
+  策略回调里的 `Context.Position` / `PositionOf` 只看到默认标签的仓位。
+  `SetStopsForTag` / `PositionTags` 以及 `Snapshot().PositionTags` 提供按标签设置与
+  查询；空字符串是合法标签并会随状态文件持久化。
 - 实盘没有交易所条件单：策略的止损/止盈由引擎盯 tick，触发后按对手价超价
   `StopSlipTicks` 跳报限价平仓，未成交按 `StopChaseMs` 撤单追价；
   上期所/能源中心按今昨仓自动拆平今/平昨。
-- 持仓/资金以 `Broker` 回报为准；本地按成交维护持仓簿、手续费与回合 `Trade`，
-  风控支持日内亏损/单笔亏损/最大持仓/单笔手数/偏离价/只减仓/止损冷却/单日止损停跑。
-- 配置 `StatePath` 后，本地持仓簿、保护性止损/止盈与策略内部状态原子写入 JSON；
-  重启时策略状态在 `Init` 后立即恢复，持仓数据在首次柜台持仓快照到达后恢复；
-  若停机期间持仓已平掉，旧保护价会被丢弃。策略要实现可恢复需额外实现
-  `moon.StatefulStrategy`（`SaveState` / `LoadState`，状态须为合法 JSON）。
-  未配置时启动日志会告警。`live/runner` 默认写入 `moon-live-state.json`（`state_file`）。
-- 柜台查询回来的当日历史成交（`EventFills`）只补录成交/委托历史，不会作为新成交
-  重复改持仓/资金；实时成交走 `EventFill`。
+- 持仓/资金以 `Broker` 回报为准；本地按成交维护持仓簿、手续费与回合 `Trade`。
+  对账会处理 `EventOrder` / `EventPositions` / `EventFill` / `EventFills` 乱序和
+  重复：部分成交、旧快照、外部开平仓、平今/平昨拆单、标签归属、快照冻结量与
+  未入账委托预留会按方向/日期/标签匹配，避免重复扣仓、漏记外部仓或抢占其他标签
+  仓位；策略/手动仓的止损止盈与可平量互不干扰。
+- 配置 `StatePath` 后，本地持仓簿、每笔 lot 的归属标签、止损止盈与策略内部状态
+  原子写入 JSON；重启时策略状态在 `Init` 后立即恢复，持仓数据在首次柜台持仓
+  快照到达后恢复；若停机期间持仓已平掉，旧保护价会被丢弃。空标签持久化为显式
+  空字段，重启用 `DefaultTag` / `ExternalTag` 时不会被误归到另一分组。策略要实现
+  可恢复需额外实现 `moon.StatefulStrategy`（`SaveState` / `LoadState`，状态须为
+  合法 JSON）。未配置时启动日志会告警。`live/runner` 默认写入
+  `moon-live-state.json`（`state_file`）。
+- 柜台查询回来的当日历史成交（`EventFills`）：未知的历史成交只补录成交/委托
+  历史，不会改变本地持仓；若成交属于当前仍跟踪的实时订单且尚未入账，会按正常
+  成交路径补记持仓/回合并释放订单预留，重复查询按成交 ID 去重。
+- 策略回调里可保存 `Context` / `Context.Tick()` 引用用于比较上一笔行情：每次
+  `OnTick`、`OnBar` 都使用独立副本，旧视图不会被后续回调覆盖。
 - 行情源可提供 `FeedEvents()`（`moon.FeedEventSource`，CTP 已实现）：异步订阅被拒
   或批量订阅失败进入 `Snapshot().FeedIssues` 与 `LiveEventFeedIssue/FeedResolved`
   事件；引擎自动按 `FeedRetryDelay` 指数退避重试订阅，失败期间禁止该合约开仓；

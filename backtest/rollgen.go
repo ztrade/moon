@@ -12,6 +12,7 @@ import (
 // RollSnapshot 某个交易日收盘后一个真实合约的活跃度快照。
 type RollSnapshot struct {
 	Contract     string
+	FirstTick    int64 // earliest observed quote; zero means the caller supplied the opening contract universe
 	OpenInterest float64
 	Volume       float64
 	LastPrice    float64
@@ -143,7 +144,16 @@ func GenerateRollSchedule(symbol string, days []RollDay, opt RollGenOptions) (*R
 		leaderByDay[i] = best.Contract
 	}
 
-	initial := leaderByDay[0]
+	// Bootstrap from the listed contracts without using first-day closing metrics.
+	initial := ""
+	for _, c := range ds[0].Contracts {
+		if (c.FirstTick == 0 || c.FirstTick <= ds[0].SessionStart) && isProductContract(symbol, c.Contract) && (initial == "" || c.Contract < initial) {
+			initial = c.Contract
+		}
+	}
+	if initial == "" {
+		return nil, fmt.Errorf("moon: no contracts observed at initial session start")
+	}
 	current := initial
 	challenger := ""
 	streak := 0
@@ -253,16 +263,14 @@ func QueryTDengineRollDays(baseURL, user, pass, symbol string, from, to int64) (
 		if err != nil {
 			continue
 		}
-		dt, err := rollDateOfDay(td)
+		_, err = rollDateOfDay(td)
 		if err != nil {
 			continue
 		}
-		qFrom := dt.AddDate(0, 0, -1) // 夜盘从前一自然日 21:00 开始
-		qTo := dt.AddDate(0, 0, 1)
 		r2, err := db.Query(
 			"select instrument_id, last(open_interest), last(volume), last(last_price), to_unixtimestamp(first(ts)) "+
-				"from ctp.market where trading_day = ? and ts >= ? and ts < ? group by instrument_id",
-			dayStr, qFrom, qTo)
+				"from ctp.market where trading_day = ? group by instrument_id",
+			dayStr)
 		if err != nil {
 			return nil, fmt.Errorf("查询交易日 %s 合约快照失败: %w", dayStr, err)
 		}
@@ -281,7 +289,7 @@ func QueryTDengineRollDays(baseURL, user, pass, symbol string, from, to int64) (
 				continue
 			}
 			day.Contracts = append(day.Contracts, RollSnapshot{
-				Contract: id, OpenInterest: oi, Volume: vol, LastPrice: px,
+				Contract: id, FirstTick: firstMs / 1000, OpenInterest: oi, Volume: vol, LastPrice: px,
 			})
 			if firstMs > 0 {
 				ts := firstMs / 1000

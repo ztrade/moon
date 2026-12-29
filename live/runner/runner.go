@@ -54,6 +54,8 @@ type SymbolConfig struct {
 
 // FileConfig 实盘 JSON 配置。参数与回测 runner 的语义保持一致。
 type FileConfig struct {
+	DefaultTag            string         `json:"default_tag,omitempty"`
+	ExternalTag           string         `json:"external_tag,omitempty"`
 	Strategy              string         `json:"strategy"`
 	Symbols               []SymbolConfig `json:"symbols"`
 	SpecFile              string         `json:"spec_file,omitempty"`
@@ -290,6 +292,7 @@ func Main() {
 		MarginCapPct: cfg.MarginCap, FeeMult: cfg.FeeMult,
 		FlatBefore: cfg.FlatBefore, TargetFrac: cfg.TargetFrac,
 		Risk: cfg.Risk, ReadOnly: cfg.ReadOnly, Verbose: cfg.Verbose, Tag: cfg.Tag,
+		DefaultTag: cfg.DefaultTag, ExternalTag: cfg.ExternalTag,
 		StatePath: cfg.StateFile, SyncTimeout: time.Duration(cfg.SyncTimeoutSec) * time.Second,
 		FeedRetryDelay:     time.Duration(cfg.FeedRetryDelaySec * float64(time.Second)),
 		FeedFailureTimeout: time.Duration(cfg.FeedFailureTimeoutSec * float64(time.Second)),

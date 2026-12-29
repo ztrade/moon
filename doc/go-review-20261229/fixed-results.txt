@@ -1,0 +1,79 @@
+Go 审查修复复测 · 2026-12-29T14:13:11.852761687+08:00
+Go 1.27.4 linux/amd64, CGO enabled
+go test ./... -exec 'env LD_LIBRARY_PATH=/home/super/go/pkg/mod/github.com/ztrade/ctp@v0.0.6/libs/linux64' -overlay doc/go-review-20261229/overlay.json -race -shuffle=on -count=2
+go vet -overlay doc/go-review-20261229/overlay.json ./...    PASS
+git diff --check    PASS
+8 packages, 352 top-level tests, 53 top-level TestReview tests. Each test passed twice. No skips or failures.
+TestReviewLocalQueryPermutations covered 36 distinct execution/report orderings per run.
+
+Packages
+PASS  github.com/ztrade/moon  (1 top-level tests)
+PASS  github.com/ztrade/moon/backtest  (141 top-level tests)
+PASS  github.com/ztrade/moon/core  (12 top-level tests)
+PASS  github.com/ztrade/moon/live  (179 top-level tests)
+PASS  github.com/ztrade/moon/live/ctp  (6 top-level tests)
+PASS  github.com/ztrade/moon/live/history  (2 top-level tests)
+PASS  github.com/ztrade/moon/live/runner  (1 top-level tests)
+PASS  github.com/ztrade/moon/runner  (10 top-level tests)
+
+Review tests
+PASS  2/2  github.com/ztrade/moon/backtest  TestReviewBarOutsideRange
+PASS  2/2  github.com/ztrade/moon/backtest  TestReviewConcurrentCacheWriters
+PASS  2/2  github.com/ztrade/moon/backtest  TestReviewConcurrentScheduleValidation
+PASS  2/2  github.com/ztrade/moon/backtest  TestReviewRollCacheMultiplier
+PASS  2/2  github.com/ztrade/moon/backtest  TestReviewRollCausality
+PASS  2/2  github.com/ztrade/moon/backtest  TestReviewSavedBacktestPosition
+PASS  2/2  github.com/ztrade/moon/backtest  TestReviewViewAppend
+PASS  2/2  github.com/ztrade/moon/backtest  TestReviewZeroEquityReturn
+PASS  2/2  github.com/ztrade/moon/live  TestReviewAddSymbolDuringHistoryWarmup
+PASS  2/2  github.com/ztrade/moon/live  TestReviewAddSymbolDuringStart
+PASS  2/2  github.com/ztrade/moon/live  TestReviewBarCloseOnIdleQuote
+PASS  2/2  github.com/ztrade/moon/live  TestReviewCloseAfterBrokerStreamEnded
+PASS  2/2  github.com/ztrade/moon/live  TestReviewConcurrentStart
+PASS  2/2  github.com/ztrade/moon/live  TestReviewDistinctFillsInQueryWindow
+PASS  2/2  github.com/ztrade/moon/live  TestReviewExpiredActiveOrder
+PASS  2/2  github.com/ztrade/moon/live  TestReviewFillArrivesBeforeOverlappingSnapshot
+PASS  2/2  github.com/ztrade/moon/live  TestReviewFilledOpenLimit
+PASS  2/2  github.com/ztrade/moon/live  TestReviewFlattenActiveClose
+PASS  2/2  github.com/ztrade/moon/live  TestReviewFreezeAtStop
+PASS  2/2  github.com/ztrade/moon/live  TestReviewGapThroughStop
+PASS  2/2  github.com/ztrade/moon/live  TestReviewGenericCloseScope
+PASS  2/2  github.com/ztrade/moon/live  TestReviewGlobalStops
+PASS  2/2  github.com/ztrade/moon/live  TestReviewInvalidOrder
+PASS  2/2  github.com/ztrade/moon/live  TestReviewLateOpenAlreadyClosed
+PASS  2/2  github.com/ztrade/moon/live  TestReviewLocalQueryPermutations
+PASS  2/2  github.com/ztrade/moon/live  TestReviewMarginReservation
+PASS  2/2  github.com/ztrade/moon/live  TestReviewNewExternalFreeze
+PASS  2/2  github.com/ztrade/moon/live  TestReviewOlderTickRewindsQuote
+PASS  2/2  github.com/ztrade/moon/live  TestReviewOrderIDsAcrossExchanges
+PASS  2/2  github.com/ztrade/moon/live  TestReviewOrderTrackingRetention
+PASS  2/2  github.com/ztrade/moon/live  TestReviewOtherStrategyCloses
+PASS  2/2  github.com/ztrade/moon/live  TestReviewProtectiveOpen
+PASS  2/2  github.com/ztrade/moon/live  TestReviewReadOnlyCancels
+PASS  2/2  github.com/ztrade/moon/live  TestReviewReconcileRealizedDates
+PASS  2/2  github.com/ztrade/moon/live  TestReviewReservedStrategyNameCancelsManual
+PASS  2/2  github.com/ztrade/moon/live  TestReviewRestoreDate
+PASS  2/2  github.com/ztrade/moon/live  TestReviewRiskStateSurvivesRestart
+PASS  2/2  github.com/ztrade/moon/live  TestReviewRiskStoppedLateOpen
+PASS  2/2  github.com/ztrade/moon/live  TestReviewSavedPosition
+PASS  2/2  github.com/ztrade/moon/live  TestReviewScopedStopCooldown
+PASS  2/2  github.com/ztrade/moon/live  TestReviewStateStopsBeforeStartupClose
+PASS  2/2  github.com/ztrade/moon/live  TestReviewStopWhileWorkingCloseReservesPosition
+PASS  2/2  github.com/ztrade/moon/live  TestReviewSyntheticPartial
+PASS  2/2  github.com/ztrade/moon/live  TestReviewTerminalOrderReopened
+PASS  2/2  github.com/ztrade/moon/live  TestReviewUnknownPositionSamplingTime
+PASS  2/2  github.com/ztrade/moon/live/ctp  TestReviewCTPDynamicMultiplier
+PASS  2/2  github.com/ztrade/moon/live/ctp  TestReviewCTPEventBacklog
+PASS  2/2  github.com/ztrade/moon/live/ctp  TestReviewCTPExternalWorking
+PASS  2/2  github.com/ztrade/moon/live/ctp  TestReviewCTPForcedClose
+PASS  2/2  github.com/ztrade/moon/live/ctp  TestReviewCTPQuoteDayFallback
+PASS  2/2  github.com/ztrade/moon/live/ctp  TestReviewCTPTradingDayIDs
+PASS  2/2  github.com/ztrade/moon/live/history  TestReviewOutOfRangeHistory
+PASS  2/2  github.com/ztrade/moon/live/runner  TestReviewRunnerTags
+
+Additional checks
+19  TestLiveOpenRiskAtSnapshotBoundary (ordinary live package suite): all 8 subcases passed twice. Six failed before the follow-up fix.
+47  Executed the production per-trading-day aggregate SQL against an in-memory SQLite fixture with compatible first/last/to_unixtimestamp functions. Two rb2701 records with trading_day=20261214 returned first tick 2026-12-11 21:00 +08:00, closing OI 120, volume 400 and price 102.
+48  TestReviewAddSymbolDuringHistoryWarmup and TestReviewAddSymbolDuringStart both passed with -race.
+49  TestReviewOrderTrackingRetention and TestReviewExpiredActiveOrder both passed with -race.
+The CTP tests used the adapter with synthetic callbacks. No live CTP account or TDengine instance was exercised.

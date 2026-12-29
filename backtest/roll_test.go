@@ -262,3 +262,22 @@ func TestRollScheduleCoverageEnforcedByEngine(t *testing.T) {
 		t.Fatal("回测区间超出换月表覆盖应直接报错")
 	}
 }
+
+func TestSavedBarContextKeepsPreRollPrices(t *testing.T) {
+	cfg := baseCfg(rollBarsForTest())
+	cfg.Spec, cfg.Feed = rollSpecForTest(), &mockFeed{all: rollTicksForTest(115)}
+	cfg.RollSchedule, cfg.RollMode, cfg.AdjustMode = rollScheduleForTest(), RollFlat, AdjustDiff
+	var before Context
+	s := &testStrat{fn: func(i int, c Context) {
+		if i == 0 {
+			before = c
+		}
+	}}
+	if _, err := Run(s, cfg); err != nil {
+		t.Fatal(err)
+	}
+	h := before.History(1)
+	if len(h) != 1 || h[0].Close != 100 || before.(ContractContext).Contract() != "AP2601" {
+		t.Fatalf("saved bar changed after roll: history=%+v contract=%s", h, before.(ContractContext).Contract())
+	}
+}

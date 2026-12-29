@@ -52,6 +52,7 @@ type Broker struct {
 	bySys                 map[string]*orderState
 	posAccum              []live.BrokerPosition
 	posQueryID            int
+	posQueryAt            time.Time
 	posDone               chan struct{}
 	posReady              bool
 	accountReady          bool
@@ -353,6 +354,9 @@ func (b *Broker) ReserveOrderRefs(count uint64) (uint64, error) {
 
 // PlaceOrder sends a limit order at req.Price.
 func (b *Broker) PlaceOrder(req live.OrderRequest) error {
+	if (req.Offset != live.OffsetOpen && !req.Offset.IsClose()) || !(req.Price > 0) || math.IsInf(req.Price, 0) {
+		return fmt.Errorf("ctp td: invalid offset or price")
+	}
 	b.mu.Lock()
 	if b.closed || !b.ready || b.api == nil {
 		b.mu.Unlock()
@@ -445,7 +449,15 @@ func (b *Broker) sendCancel(clientID string, attempt int) error {
 	b.mu.Lock()
 	st := b.byClient[clientID]
 	if st == nil {
-		st = b.bySys[strings.TrimSpace(clientID)]
+		for _, candidate := range b.bySys {
+			if candidate.sysID == strings.TrimSpace(clientID) {
+				if st != nil && st != candidate {
+					b.mu.Unlock()
+					return fmt.Errorf("ctp td: ambiguous order system ID %q", clientID)
+				}
+				st = candidate
+			}
+		}
 	}
 	if st == nil {
 		st = b.byRef[orderKey{frontID: b.frontID, sessionID: b.sessionID, orderRef: strings.TrimSpace(clientID)}]
@@ -595,10 +607,20 @@ func (b *Broker) logError(format string, args ...any) {
 }
 
 func (b *Broker) emit(ev live.BrokerEvent) {
+	b.mu.Lock()
+	ctx := b.ctx
+	closed := b.closed
+	b.mu.Unlock()
+	if closed {
+		return
+	}
+	var done <-chan struct{}
+	if ctx != nil {
+		done = ctx.Done()
+	}
 	select {
 	case b.events <- ev:
-	default:
-		log.Printf("ctp td: event channel full, dropped event type=%d", ev.Type)
+	case <-done:
 	}
 }
 
@@ -852,6 +874,7 @@ func (b *Broker) queryPositions() {
 	}
 	b.posQueryID++
 	id := b.posQueryID
+	b.posQueryAt = time.Now()
 	b.posAccum = b.posAccum[:0]
 	b.posDone = done
 	api := b.api
@@ -1449,6 +1472,10 @@ func (s *tdSpi) rejectOrder(p *zctp.CThostFtdcInputOrderField, info *zctp.CThost
 		frontID: s.b.frontID, sessionID: s.b.sessionID,
 		orderRef: strings.TrimSpace(p.OrderRef),
 	}]
+	if st != nil {
+		cp := *st
+		st = &cp
+	}
 	s.b.mu.Unlock()
 	if st == nil {
 		s.b.logError("ctp td: order insert rejected ref=%s: %d %s", p.OrderRef, info.ErrorID, info.ErrorMsg)
@@ -1495,6 +1522,10 @@ func (s *tdSpi) OnRspError(info *zctp.CThostFtdcRspInfoField, _ int, _ bool) {
 	}
 }
 
+func systemOrderKey(exchange, id string) string {
+	return strings.ToUpper(strings.TrimSpace(exchange)) + ":" + strings.TrimSpace(id)
+}
+
 func (s *tdSpi) OnRtnOrder(p *zctp.CThostFtdcOrderField) {
 	if p == nil {
 		return
@@ -1504,7 +1535,7 @@ func (s *tdSpi) OnRtnOrder(p *zctp.CThostFtdcOrderField) {
 	s.b.mu.Lock()
 	st := s.b.byRef[key]
 	if st == nil && p.OrderSysID != "" {
-		st = s.b.bySys[strings.TrimSpace(p.OrderSysID)]
+		st = s.b.bySys[systemOrderKey(p.ExchangeID, p.OrderSysID)]
 	}
 	if st == nil && (p.FrontID == 0 || p.SessionID == 0) {
 		// A few fronts omit the session fields on order callbacks.
@@ -1513,6 +1544,14 @@ func (s *tdSpi) OnRtnOrder(p *zctp.CThostFtdcOrderField) {
 			st = s.b.orderStateByRefLocked(ref, p.InstrumentID)
 		}
 	}
+	if st == nil && (ref != "" || strings.TrimSpace(p.OrderSysID) != "") {
+		id := "Q-" + systemOrderKey(p.ExchangeID, p.OrderSysID)
+		if strings.TrimSpace(p.OrderSysID) == "" {
+			id = fmt.Sprintf("Q-%s:%d-%d-%s", p.ExchangeID, p.FrontID, p.SessionID, ref)
+		}
+		st = &orderState{clientID: id, orderRef: ref, symbol: p.InstrumentID, exchangeID: p.ExchangeID, side: sideFromByte(p.Direction), frontID: p.FrontID, sessionID: p.SessionID}
+		s.b.byClient[id] = st
+	}
 	if st != nil {
 		if st.frontID == 0 && st.sessionID == 0 {
 			st.frontID, st.sessionID = p.FrontID, p.SessionID
@@ -1520,12 +1559,14 @@ func (s *tdSpi) OnRtnOrder(p *zctp.CThostFtdcOrderField) {
 		if p.OrderSysID != "" {
 			st.sysID = strings.TrimSpace(p.OrderSysID)
 			st.sysIDRaw = p.OrderSysID
-			s.b.bySys[st.sysID] = st
+			s.b.bySys[systemOrderKey(p.ExchangeID, st.sysID)] = st
 		}
 		if p.ExchangeID != "" {
 			st.exchangeID = strings.TrimSpace(p.ExchangeID)
 		}
 		s.b.byRef[key] = st
+		copyState := *st
+		st = &copyState
 	}
 	s.b.mu.Unlock()
 	if st == nil {
@@ -1548,7 +1589,7 @@ func (s *tdSpi) OnRtnOrder(p *zctp.CThostFtdcOrderField) {
 		ID: st.clientID, OrderRef: st.orderRef, OrderSysID: st.sysID,
 		Exchange: st.exchangeID, Symbol: p.InstrumentID, Side: st.side,
 		Price: p.LimitPrice * mult, Qty: p.VolumeTotalOriginal, Filled: p.VolumeTraded,
-		Status: status, Time: time.Now(), Reason: reason,
+		Status: status, Time: parseTradeTime(p.InsertDate, p.InsertTime), Reason: reason,
 		StrategyID: st.strategyID, Offset: offset,
 	}})
 	if status == live.OrderFilled || status == live.OrderCanceled || status == live.OrderRejected {
@@ -1562,11 +1603,10 @@ func (s *tdSpi) OnRtnTrade(p *zctp.CThostFtdcTradeField) {
 	}
 	ref := strings.TrimSpace(p.OrderRef)
 	s.b.mu.Lock()
-	st := s.b.bySys[strings.TrimSpace(p.OrderSysID)]
+	st := s.b.bySys[systemOrderKey(p.ExchangeID, p.OrderSysID)]
 	if st == nil {
 		st = s.b.orderStateByRefLocked(ref, p.InstrumentID)
 	}
-	s.b.mu.Unlock()
 	clientID := ""
 	reason, strategyID := "", ""
 	offset := offsetFromByte(p.OffsetFlag)
@@ -1574,17 +1614,21 @@ func (s *tdSpi) OnRtnTrade(p *zctp.CThostFtdcTradeField) {
 		clientID = st.clientID
 		reason, strategyID = st.reason, st.strategyID
 	}
+	s.b.mu.Unlock()
 	if clientID == "" {
-		clientID = "EXT-" + ref
+		clientID = "Q-" + systemOrderKey(p.ExchangeID, p.OrderSysID)
+		if strings.TrimSpace(p.OrderSysID) == "" {
+			clientID = "EXT-" + systemOrderKey(p.ExchangeID, ref)
+		}
 	}
-	tradeID := makeTradeID(p.ExchangeID, p.TradeID, p.Direction,
+	tradeID := makeTradeID(p.TradingDay, p.TradeDate, p.ExchangeID, p.TradeID, p.Direction,
 		ref, p.TradeTime, p.SequenceNo, p.Volume)
 	mult := s.b.multiplier(p.InstrumentID)
 	t := &live.Fill{
 		ID: tradeID, OrderID: clientID, Symbol: p.InstrumentID,
 		Exchange: strings.TrimSpace(p.ExchangeID),
 		Side:     sideFromByte(p.Direction), Price: p.Price * mult, Qty: p.Volume,
-		Time: tradeTime(p.TradeDate, p.TradeTime), Reason: reason,
+		Time: parseTradeTime(p.TradeDate, p.TradeTime), Reason: reason,
 		StrategyID: strategyID, Offset: offset,
 	}
 	s.b.emit(live.BrokerEvent{Type: live.EventFill, Fill: t})
@@ -1760,7 +1804,7 @@ func (s *tdSpi) OnRspQryOrder(p *zctp.CThostFtdcOrderField, info *zctp.CThostFtd
 			key := orderKey{frontID: p.FrontID, sessionID: p.SessionID, orderRef: orderRef}
 			st := s.b.byRef[key]
 			if st == nil {
-				st = s.b.bySys[sysID]
+				st = s.b.bySys[systemOrderKey(exchange, sysID)]
 			}
 			if st != nil {
 				id = st.clientID
@@ -1781,7 +1825,7 @@ func (s *tdSpi) OnRspQryOrder(p *zctp.CThostFtdcOrderField, info *zctp.CThostFtd
 				}
 				st.exchangeID = exchange
 			} else {
-				id = "Q-" + id
+				id = "Q-" + systemOrderKey(exchange, id)
 				st = &orderState{
 					clientID: id, orderRef: orderRef, sysID: sysID,
 					sysIDRaw: p.OrderSysID, exchangeID: exchange, symbol: symbol,
@@ -1795,14 +1839,9 @@ func (s *tdSpi) OnRspQryOrder(p *zctp.CThostFtdcOrderField, info *zctp.CThostFtd
 				s.b.byRef[key] = st
 			}
 			if sysID != "" {
-				s.b.bySys[sysID] = st
+				s.b.bySys[systemOrderKey(exchange, sysID)] = st
 			}
-			if sysID != "" {
-				s.b.orderSeen[sysID] = true
-			}
-			if orderRef != "" {
-				s.b.orderSeen[orderRef] = true
-			}
+			s.b.orderSeen[id] = true
 			s.b.mu.Unlock()
 			s.b.emit(live.BrokerEvent{Type: live.EventOrder, Order: &live.Order{
 				ID: id, OrderRef: orderRef, OrderSysID: sysID, Exchange: exchange,
@@ -1861,7 +1900,7 @@ func (s *tdSpi) OnRspQryTrade(p *zctp.CThostFtdcTradeField, info *zctp.CThostFtd
 		strategyID := ""
 		reason := "查询成交"
 		s.b.mu.Lock()
-		st := s.b.bySys[strings.TrimSpace(p.OrderSysID)]
+		st := s.b.bySys[systemOrderKey(p.ExchangeID, p.OrderSysID)]
 		if st == nil {
 			st = s.b.orderStateByRefLocked(ref, symbol)
 		}
@@ -1873,19 +1912,19 @@ func (s *tdSpi) OnRspQryTrade(p *zctp.CThostFtdcTradeField, info *zctp.CThostFtd
 		}
 		s.b.mu.Unlock()
 		if clientID == "" {
-			clientID = "Q-" + strings.TrimSpace(p.OrderSysID)
-			if clientID == "Q-" {
-				clientID = "Q-" + ref
+			clientID = "Q-" + systemOrderKey(p.ExchangeID, p.OrderSysID)
+			if strings.TrimSpace(p.OrderSysID) == "" {
+				clientID = "EXT-" + systemOrderKey(p.ExchangeID, ref)
 			}
 		}
-		tradeID := makeTradeID(p.ExchangeID, p.TradeID, p.Direction,
+		tradeID := makeTradeID(p.TradingDay, p.TradeDate, p.ExchangeID, p.TradeID, p.Direction,
 			ref, p.TradeTime, p.SequenceNo, p.Volume)
 		mult := s.b.multiplier(symbol)
 		t := live.Fill{
 			ID: tradeID, OrderID: clientID, Symbol: symbol,
 			Exchange: strings.TrimSpace(p.ExchangeID),
 			Side:     sideFromByte(p.Direction), Price: p.Price * mult, Qty: p.Volume,
-			Time:   tradeTime(p.TradeDate, p.TradeTime),
+			Time:   parseTradeTime(p.TradeDate, p.TradeTime),
 			Reason: reason, StrategyID: strategyID,
 			Offset: offsetFromByte(p.OffsetFlag),
 		}
@@ -1909,28 +1948,34 @@ func (s *tdSpi) OnRspQryInvestorPosition(p *zctp.CThostFtdcInvestorPositionField
 		s.b.signalPosDone(reqID)
 		return
 	}
+	var pos live.BrokerPosition
+	var ok bool
+	if p != nil {
+		pos, ok = s.positionFromCTP(p)
+	}
 	s.b.mu.Lock()
-	current := s.b.posQueryID
-	s.b.mu.Unlock()
-	if reqID != current {
+	if reqID != s.b.posQueryID {
+		s.b.mu.Unlock()
 		return
 	}
-	if p != nil {
-		if pos, ok := s.positionFromCTP(p); ok {
-			s.b.mu.Lock()
-			s.b.posAccum = append(s.b.posAccum, pos)
-			s.b.mu.Unlock()
-		}
+	if ok {
+		s.b.posAccum = append(s.b.posAccum, pos)
 	}
-	if last {
-		s.b.mu.Lock()
-		out := append([]live.BrokerPosition(nil), s.b.posAccum...)
-		s.b.posAccum = s.b.posAccum[:0]
+	if !last {
 		s.b.mu.Unlock()
-		s.b.emit(live.BrokerEvent{Type: live.EventPositions, Positions: out})
-		s.b.signalPosDone(reqID)
-		s.b.markPositionsReady()
+		return
 	}
+	out := append([]live.BrokerPosition(nil), s.b.posAccum...)
+	s.b.posAccum = s.b.posAccum[:0]
+	at := s.b.posQueryAt
+	day, _ := strconv.Atoi(s.b.tradingDay)
+	responseAt := time.Now()
+	s.b.mu.Unlock()
+	s.b.emit(live.BrokerEvent{
+		Type: live.EventPositions, Positions: out, SyncedAt: at, PositionResponseAt: responseAt, PositionDay: day,
+	})
+	s.b.signalPosDone(reqID)
+	s.b.markPositionsReady()
 }
 
 // inferMultiplier recovers the contract multiplier from PositionCost when
@@ -2154,7 +2199,7 @@ func offsetFlag(o live.Offset) string {
 
 func offsetFromByte(b byte) live.Offset {
 	switch b {
-	case '1':
+	case '1', '2', '5', '6':
 		return live.OffsetClose
 	case '3':
 		return live.OffsetCloseToday
@@ -2201,28 +2246,44 @@ func orderStatusWithSubmit(status, submit byte) string {
 // exchanges can use the same number for the two sides of a trade, and the
 // direction is part of the trade's identity. ExchangeID is included when
 // available, matching the official recommendation.
-func makeTradeID(exchange, tradeID string, direction byte, ref, tm string, seq, volume int) string {
+func makeTradeID(day, date, exchange, tradeID string, direction byte, ref, tm string, seq, volume int) string {
 	tradeID = strings.TrimSpace(tradeID)
 	if tradeID == "" {
 		tradeID = fmt.Sprintf("%s-%s-%d-%d", ref, strings.TrimSpace(tm), seq, volume)
 	}
+	if day = strings.TrimSpace(day); day == "" {
+		day = strings.TrimSpace(date)
+	}
 	dir := string(direction)
 	exchange = strings.TrimSpace(exchange)
+	id := tradeID + "-" + dir
 	if exchange != "" {
-		return exchange + "-" + tradeID + "-" + dir
+		id = exchange + "-" + tradeID + "-" + dir
 	}
-	return tradeID + "-" + dir
+	if day != "" {
+		return day + "-" + id
+	}
+	return id
 }
 
 func tradeTime(date, tm string) time.Time {
+	if t := parseTradeTime(date, tm); !t.IsZero() {
+		return t
+	}
+	return time.Now()
+}
+
+// Leave an unknown execution time unset so position reconciliation can
+// distinguish it from a fill known to have occurred after a snapshot.
+func parseTradeTime(date, tm string) time.Time {
 	date = strings.TrimSpace(date)
 	tm = strings.TrimSpace(tm)
 	if date == "" || tm == "" {
-		return time.Now()
+		return time.Time{}
 	}
 	loc := time.FixedZone("CST", 8*3600)
 	if t, err := time.ParseInLocation("20060102 15:04:05", date+" "+tm, loc); err == nil {
 		return t
 	}
-	return time.Now()
+	return time.Time{}
 }

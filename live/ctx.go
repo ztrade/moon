@@ -3,6 +3,7 @@ package live
 import (
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/ztrade/moon/core"
 )
@@ -37,13 +38,21 @@ type liveAction struct {
 // History 只含已收盘 bar，OnTick 看不到正在形成的 bar；下的单在回调返回后
 // 由引擎校验并发往交易通道（不会在同一笔行情内伪造成交）。
 type liveContext struct {
-	e      *LiveEngine
-	sym    *liveSymbol
-	tick   *Tick
-	now    int64
-	bar    bool
-	acts   []liveAction
-	signal string
+	e         *LiveEngine
+	sym       *liveSymbol
+	tick      *Tick
+	now       int64
+	bars      []Bar
+	histories []liveContextHistory
+	acts      []liveAction
+}
+
+// Bar prefixes shared by earlier callbacks stay immutable.
+type liveContextHistory struct {
+	position Position
+	key      string
+	contract string
+	bars     []Bar
 }
 
 func (c *liveContext) Tick() *Tick { return c.tick }
@@ -51,27 +60,29 @@ func (c *liveContext) Tick() *Tick { return c.tick }
 func (c *liveContext) Symbol() string { return c.sym.key }
 
 func (c *liveContext) Symbols() []string {
-	out := make([]string, len(c.e.codes))
-	copy(out, c.e.codes)
+	out := make([]string, len(c.histories))
+	for i, h := range c.histories {
+		out[i] = h.key
+	}
 	return out
 }
 
 func (c *liveContext) History(n int) []Bar {
-	if n <= 0 {
-		return nil
-	}
-	return copyTailBars(c.sym.bars, n)
+	return copyTailBars(c.bars, n)
 }
 
 func (c *liveContext) HistoryOf(symbol string, n int) []Bar {
-	if n <= 0 {
-		return nil
+	symbol = strings.TrimSpace(symbol)
+	var contractBars []Bar
+	for _, h := range c.histories {
+		if strings.EqualFold(symbol, h.key) {
+			return copyTailBars(h.bars, n)
+		}
+		if strings.EqualFold(symbol, h.contract) {
+			contractBars = h.bars
+		}
 	}
-	s := c.e.lookupSymbolLocked(symbol)
-	if s == nil {
-		return nil
-	}
-	return copyTailBars(s.bars, n)
+	return copyTailBars(contractBars, n)
 }
 
 func copyTailBars(bars []Bar, n int) []Bar {
@@ -90,14 +101,18 @@ func copyTailBars(bars []Bar, n int) []Bar {
 
 func (c *liveContext) Now() int64 { return c.now }
 
-func (c *liveContext) Position() Position { return c.sym.book.pos() }
+func (c *liveContext) Position() Position {
+	return c.PositionOf(c.sym.key)
+}
 
 func (c *liveContext) PositionOf(symbol string) Position {
-	s := c.e.lookupSymbolLocked(symbol)
-	if s == nil {
-		return Position{}
+	symbol = strings.TrimSpace(symbol)
+	for _, h := range c.histories {
+		if strings.EqualFold(h.key, symbol) || strings.EqualFold(h.contract, symbol) {
+			return h.position
+		}
 	}
-	return s.book.pos()
+	return Position{}
 }
 
 func (c *liveContext) Equity() float64 { return c.e.equityLocked(c.sym, 0) }

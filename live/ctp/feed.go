@@ -14,6 +14,7 @@ import (
 
 	zctp "github.com/ztrade/ctp"
 
+	"github.com/ztrade/moon/core"
 	live "github.com/ztrade/moon/live"
 )
 
@@ -44,7 +45,21 @@ type Feed struct {
 	loginCh    chan error
 }
 
+func (f *Feed) RegisterLiveSymbol(ls live.LiveSymbol) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	id := strings.TrimSpace(ls.Symbol)
+	if id == "" {
+		id = ls.Contract
+	}
+	if id != "" {
+		f.byID[ctpSymbolKey(id)] = Symbol{ID: id, Multiplier: ls.Spec.Effective(ls.Contract).Mult}
+	}
+}
+
 func (f *Feed) lookupSymbol(symbol string) (Symbol, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	symbol = strings.TrimSpace(symbol)
 	if s, ok := f.byID[ctpSymbolKey(symbol)]; ok {
 		return s, true
@@ -53,6 +68,10 @@ func (f *Feed) lookupSymbol(symbol string) (Symbol, bool) {
 		if strings.EqualFold(k, symbol) {
 			return s, true
 		}
+	}
+	code := strings.TrimRight(symbol, "0123456789")
+	if spec, ok := core.LookupSpec(code); ok {
+		return Symbol{ID: symbol, Multiplier: spec.Effective(symbol).Mult}, true
 	}
 	return Symbol{}, false
 }
@@ -486,10 +505,11 @@ func (s *mdSpi) OnRtnDepthMarketData(d *zctp.CThostFtdcDepthMarketDataField) {
 	if ok && strings.TrimSpace(meta.ID) != "" {
 		symbol = strings.TrimSpace(meta.ID)
 	}
-	mult := 1.0
-	if meta.Multiplier > 0 {
-		mult = meta.Multiplier
+	if !ok || meta.Multiplier <= 0 {
+		s.f.emitFeedEvent(live.FeedEvent{Symbol: symbol, OK: false, Message: "missing contract multiplier"})
+		return
 	}
+	mult := meta.Multiplier
 	last := d.LastPrice
 	if !validPrice(last) {
 		last = d.PreClosePrice
@@ -498,9 +518,7 @@ func (s *mdSpi) OnRtnDepthMarketData(d *zctp.CThostFtdcDepthMarketDataField) {
 		return
 	}
 	tradingDay := strings.TrimSpace(d.TradingDay)
-	if tradingDay == "" {
-		tradingDay = strings.TrimSpace(d.ActionDay)
-	}
+
 	now := time.Now()
 	tickTime := ctpTimeAt(now, d.UpdateTime, d.UpdateMillisec)
 	// 过滤非交易时段的静态快照/旧夜盘回放，避免误触止损或造出假 bar。

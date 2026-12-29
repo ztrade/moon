@@ -8,12 +8,30 @@ import "fmt"
 // 其它品种同理——它们的 close 事件在同一个时间戳批次里更早处理，所以能看到
 // 彼此刚收盘的 bar；但看不到任何尚未发生的行情。
 type portfolioCtx struct {
-	e    *portfolioEngine
-	sym  *pSym
-	k    int
-	tick *Tick
-	bar  bool
-	now  int64
+	e       *portfolioEngine
+	sym     *pSym
+	k       int
+	tick    *Tick
+	history map[*pSym]portfolioHistory
+	now     int64
+}
+
+type portfolioHistory struct {
+	position Position
+	bars     []Bar
+	adjust   *rollAdjust
+	contract string
+}
+
+// All callbacks between bar closes and rolls share the same immutable prefixes.
+func (pe *portfolioEngine) historyView() map[*pSym]portfolioHistory {
+	if pe.history == nil {
+		pe.history = make(map[*pSym]portfolioHistory, len(pe.syms))
+		for _, s := range pe.syms {
+			pe.history[s] = portfolioHistory{bars: s.bars[:s.closedK+1], adjust: s.adjust, contract: s.contract, position: s.pos}
+		}
+	}
+	return pe.history
 }
 
 func (c *portfolioCtx) Tick() *Tick { return c.tick }
@@ -21,7 +39,7 @@ func (c *portfolioCtx) Tick() *Tick { return c.tick }
 func (c *portfolioCtx) Symbol() string { return c.sym.code }
 
 // Contract 当前品种正在交易的真实合约（换月后切换）。
-func (c *portfolioCtx) Contract() string { return c.sym.contract }
+func (c *portfolioCtx) Contract() string { return c.history[c.sym].contract }
 
 func (c *portfolioCtx) Symbols() []string {
 	out := make([]string, len(c.e.codes))
@@ -42,19 +60,14 @@ func (c *portfolioCtx) HistoryOf(symbol string, n int) []Bar {
 		return nil
 	}
 	s := c.e.lookup(symbol)
-	if s == nil || s.closedK < 0 || s.closedK >= len(s.bars) {
+	h := c.history[s]
+	if len(h.bars) == 0 {
 		return nil
 	}
-	hi := s.closedK
-	lo := hi - n + 1
-	if lo < 0 {
-		lo = 0
-	}
-	out := make([]Bar, hi-lo+1)
-	copy(out, s.bars[lo:hi+1])
-	if s.adjust != nil {
+	out := append([]Bar(nil), h.bars[max(0, len(h.bars)-n):]...)
+	if h.adjust != nil {
 		for i := range out {
-			s.adjust.apply(&out[i], s.roll)
+			h.adjust.apply(&out[i], s.roll)
 		}
 	}
 	return out
@@ -73,14 +86,14 @@ func (c *portfolioCtx) Now() int64 {
 	return c.e.curTs
 }
 
-func (c *portfolioCtx) Position() Position { return c.sym.pos }
+func (c *portfolioCtx) Position() Position { return c.history[c.sym].position }
 
 func (c *portfolioCtx) PositionOf(symbol string) Position {
 	s := c.e.lookup(symbol)
 	if s == nil {
 		return Position{}
 	}
-	return s.pos
+	return c.history[s].position
 }
 
 // Equity 组合共享账户的总权益（所有品种的现金 + 浮盈，扣过手续费）。

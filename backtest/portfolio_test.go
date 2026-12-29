@@ -439,3 +439,45 @@ func TestPortfolioDailyReturnsNoDuplicateDays(t *testing.T) {
 		t.Fatalf("组合日收益应有 2 个交易日，得 %d（日收益重复计日）", res.Risk.Days)
 	}
 }
+
+func TestPortfolioSavedContextKeepsHistory(t *testing.T) {
+	bars := mkBars([][5]float64{{100, 101, 99, 100, 1}, {101, 102, 100, 101, 1}})
+	var saved Context
+	s := &testStrat{fn: func(i int, c Context) {
+		if c.Symbol() != "aa" {
+			return
+		}
+		if saved == nil {
+			saved = c
+			if got := len(saved.HistoryOf("bb", 10)); got != 1 {
+				t.Fatalf("initial HistoryOf len %d", got)
+			}
+		} else if got := len(saved.HistoryOf("bb", 10)); got != 1 {
+			t.Fatalf("saved HistoryOf len %d; want same first bar", got)
+		}
+	}}
+	if _, err := RunPortfolio(s, pfCfg(pfSym("aa", 10, bars), pfSym("bb", 10, bars))); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPortfolioSavedTickHistoryAcrossRoll(t *testing.T) {
+	bars := rollBarsForTest()
+	var before Context
+	s := &testStrat{fn: func(int, Context) {}, onTick: func(c Context) {
+		if c.Symbol() == "ap" && c.Tick().Contract == "AP2601" && len(c.History(1)) > 0 {
+			before = c
+		}
+	}}
+	cfg := pfCfg(SymbolConfig{Spec: rollSpecForTest(), Bars: bars, Feed: &mockFeed{all: rollTicksForTest(115)}, RollSchedule: rollScheduleForTest()})
+	if _, err := RunPortfolio(s, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if before == nil {
+		t.Fatal("missing pre-roll tick")
+	}
+	h := before.History(2)
+	if len(h) != 1 || h[0].Close != 100 || before.(ContractContext).Contract() != "AP2601" {
+		t.Fatalf("pre-roll context changed: history=%+v contract=%s", h, before.(ContractContext).Contract())
+	}
+}

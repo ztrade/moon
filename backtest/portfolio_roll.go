@@ -45,6 +45,8 @@ func (pe *portfolioEngine) closeForRoll(s *pSym, k int, t Tick) *portfolioRollPl
 	if s.contract == "" {
 		s.contract = newContract
 		s.spec = s.specFor(newContract)
+		pe.history = nil
+		s.adjust = s.adjust.clone()
 		s.adjust.ensure(newContract)
 		return nil
 	}
@@ -119,6 +121,8 @@ func (pe *portfolioEngine) closeForRoll(s *pSym, k int, t Tick) *portfolioRollPl
 		}
 	}
 	s.day = newDay
+	pe.history = nil
+	s.adjust = s.adjust.clone()
 	s.adjust.onRoll(old, newContract, oldTick.Last, t.Last)
 	s.contract = newContract
 	s.spec = s.specFor(newContract)
@@ -177,6 +181,7 @@ func (pe *portfolioEngine) reopenRollLots(s *pSym, k int, t Tick, p *portfolioRo
 			newNotional += px * lots
 		}
 		s.refreshPos()
+		pe.history = nil
 	}
 	newPx := t.Last
 	if newLots > 0 {

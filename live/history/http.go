@@ -73,16 +73,10 @@ func (h *HTTP) Bars(ctx context.Context, sym live.LiveSymbol, period int64, limi
 	if firstErr != nil {
 		return nil, firstErr
 	}
-	if msErr != nil && len(bars) == 0 {
+	if msErr != nil {
 		return nil, msErr
 	}
-	if len(bars) == 0 && len(msBars) == 0 {
-		return nil, fmt.Errorf("history: no bars in requested range")
-	}
-	if len(bars) > 0 {
-		return scaleBars(bars, mult, period, limit), nil
-	}
-	return scaleBars(msBars, mult, period, limit), nil
+	return nil, fmt.Errorf("history: no bars in requested range")
 }
 
 func scaleBars(bars []live.Bar, mult float64, period int64, limit int) []live.Bar {

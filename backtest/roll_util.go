@@ -2,6 +2,7 @@ package backtest
 
 import (
 	"fmt"
+	"maps"
 	"time"
 )
 
@@ -15,6 +16,13 @@ type rollAdjust struct {
 	offset  map[string]float64 // 价差复权累加值
 	factor  map[string]float64 // 比例复权累乘值
 	current string
+}
+
+func (a *rollAdjust) clone() *rollAdjust {
+	b := *a
+	b.offset = maps.Clone(a.offset)
+	b.factor = maps.Clone(a.factor)
+	return &b
 }
 
 func newRollAdjust(mode AdjustMode, current string) *rollAdjust {

@@ -37,7 +37,7 @@ type rollPlan struct {
 //   - 撤销旧合约全部未成交委托；
 //   - 按旧合约最后一笔行情（而不是新合约行情）平掉旧仓，记 ExitRoll；
 //   - transfer 模式保存旧仓，由 reopenRollLots 在新 tick 上等量开回。
-func (e *engine) closeForRoll(k int, t Tick) *rollPlan {
+func (e *engine) closeForRoll(k int, t *Tick) *rollPlan {
 	if e.cfg.RollSchedule == nil || e.cfg.RollMode == RollNone {
 		return nil
 	}
@@ -53,10 +53,11 @@ func (e *engine) closeForRoll(k int, t Tick) *rollPlan {
 	if e.contract == "" {
 		e.contract = newContract
 		e.spec = e.specFor(newContract)
+		e.adjust = e.adjust.clone()
 		e.adjust.ensure(newContract)
 		return nil
 	}
-	if strings.EqualFold(newContract, e.contract) {
+	if newContract == e.contract || strings.EqualFold(newContract, e.contract) {
 		return nil
 	}
 
@@ -65,7 +66,10 @@ func (e *engine) closeForRoll(k int, t Tick) *rollPlan {
 	if r, ok := e.cfg.RollSchedule.RollAt(int64(t.Ts)); ok && strings.EqualFold(r.New, newContract) {
 		meta = r
 	}
-	oldTick := e.lastTick
+	var oldTick Tick
+	if e.lastTick != nil {
+		oldTick = *e.lastTick
+	}
 	if oldTick.Last <= 0 {
 		// 旧合约最后一笔行情缺失（数据缺口）：只退化到最近一次估值价，
 		// 并留下警告，绝不能用新合约价格去平旧仓。
@@ -131,6 +135,7 @@ func (e *engine) closeForRoll(k int, t Tick) *rollPlan {
 		}
 	}
 
+	e.adjust = e.adjust.clone()
 	e.adjust.onRoll(old, newContract, oldTick.Last, t.Last)
 	e.contract = newContract
 	e.spec = e.specFor(newContract)
@@ -144,7 +149,7 @@ func (e *engine) closeForRoll(k int, t Tick) *rollPlan {
 // reopenRollLots 在 transfer 模式下把旧仓在新合约上等量开回，并记录换月。
 // 换月价差通过真实成交进入权益：旧仓按旧合约平仓、新仓按新合约开仓，
 // 不是把主连价格跳空凭空当成盈亏。
-func (e *engine) reopenRollLots(k int, t Tick, p *rollPlan) {
+func (e *engine) reopenRollLots(k int, t *Tick, p *rollPlan) {
 	newLots := 0.0
 	newNotional := 0.0
 	if p.mode == RollTransfer && len(p.transfer) > 0 {

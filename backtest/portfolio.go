@@ -3,6 +3,7 @@ package backtest
 import (
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -74,6 +75,24 @@ type PortfolioConfig struct {
 //   - 策略通过 Context.Symbol() 识别当前品种；HistoryOf/PositionOf 可看
 //     其它品种截至当前事件时刻的数据。
 //   - 回测结束按每个品种最后一笔行情（无行情时回落末根收盘）强平。
+func trimPortfolioBars(bars []Bar, from, to, span int64) []Bar {
+	for len(bars) > 0 && from > 0 && bars[0].Start+span <= from {
+		bars = bars[1:]
+	}
+	for len(bars) > 0 && to > 0 && bars[len(bars)-1].Start >= to {
+		bars = bars[:len(bars)-1]
+	}
+	if len(bars) == 0 {
+		return nil
+	}
+	partial := (from > 0 && from > bars[0].Start) ||
+		(to > 0 && to < bars[len(bars)-1].Start+span)
+	if partial {
+		bars = slices.Clone(bars)
+	}
+	return bars
+}
+
 func RunPortfolio(s Strategy, cfg PortfolioConfig) (*Result, error) {
 	if s == nil {
 		return nil, fmt.Errorf("moon: nil strategy")
@@ -96,6 +115,10 @@ func RunPortfolio(s Strategy, cfg PortfolioConfig) (*Result, error) {
 
 	// 复制并按品种代码排序：事件同秒时的先后、OnBar 回调顺序、警告顺序
 	// 都依赖这个顺序。排序后结果可复现，不受调用方传参顺序影响。
+	span := cfg.BarSeconds
+	if span <= 0 {
+		span = 60
+	}
 	syms := make([]SymbolConfig, len(cfg.Symbols))
 	for i := range cfg.Symbols {
 		syms[i] = cfg.Symbols[i]
@@ -105,6 +128,10 @@ func RunPortfolio(s Strategy, cfg PortfolioConfig) (*Result, error) {
 		}
 		if len(syms[i].Bars) == 0 {
 			return nil, fmt.Errorf("moon: %s: empty bars", syms[i].Spec.Code)
+		}
+		syms[i].Bars = trimPortfolioBars(syms[i].Bars, cfg.From, cfg.To, span)
+		if len(syms[i].Bars) == 0 {
+			return nil, fmt.Errorf("moon: %s: empty bars in requested range", syms[i].Spec.Code)
 		}
 		if syms[i].Feed == nil {
 			return nil, fmt.Errorf("moon: %s: 必须提供 tick 数据源", syms[i].Spec.Code)
@@ -257,7 +284,12 @@ func RunPortfolio(s Strategy, cfg PortfolioConfig) (*Result, error) {
 			pe.sample(pe.axisDay, ts, pe.markEquity())
 		}
 		for _, c := range closes {
-			pe.str.OnBar(&portfolioCtx{e: pe, sym: c.sym, k: c.ev.barK, bar: true})
+			b := c.sym.bars[c.ev.barK]
+			partialStart, partialEnd := pe.partialBar(c.sym, c.ev.barK)
+			if partialEnd || (partialStart && b.Volume <= 0) {
+				continue
+			}
+			pe.str.OnBar(&portfolioCtx{e: pe, sym: c.sym, k: c.ev.barK, history: pe.historyView()})
 		}
 		for _, t := range ticks {
 			if pe.fatal != nil {
@@ -336,9 +368,10 @@ type portfolioEngine struct {
 	str  Strategy
 	span int64
 
-	syms  []*pSym
-	codes []string
-	index map[string]*pSym
+	syms    []*pSym
+	codes   []string
+	index   map[string]*pSym
+	history map[*pSym]portfolioHistory
 
 	cash   float64
 	fees   float64
@@ -438,6 +471,7 @@ func (pe *portfolioEngine) advance(s *pSym) bool {
 		s.k = 0
 		s.barClosed = false
 		s.tbuf = pe.ticksOf(s, 0)
+		pe.clipPartialBar(s, 0)
 		s.ti = 0
 		s.gbuf, s.gi = nil, 0
 		if pe.cfg.From > 0 {
@@ -455,6 +489,7 @@ func (pe *portfolioEngine) advance(s *pSym) bool {
 			s.k++
 			s.barClosed = false
 			s.tbuf = pe.ticksOf(s, s.k)
+			pe.clipPartialBar(s, s.k)
 			s.ti = 0
 			s.gbuf, s.gi = nil, 0
 			from, to := pe.clampRange(prevEnd, s.bars[s.k].Start)
@@ -483,6 +518,34 @@ func (pe *portfolioEngine) advance(s *pSym) bool {
 	return false
 }
 
+// clipPartialBar replaces the input full-window OHLC of a bar clipped by the
+// backtest [From, To) range with the OHLC of the ticks actually inside it.
+func (pe *portfolioEngine) clipPartialBar(s *pSym, k int) {
+	b := &s.bars[k]
+	if !((pe.cfg.From > 0 && b.Start < pe.cfg.From) ||
+		(pe.cfg.To > 0 && b.Start+pe.span > pe.cfg.To)) {
+		return
+	}
+	clipped := AggregateTicks(s.tbuf, pe.span)
+	if len(clipped) > 0 {
+		last := clipped[len(clipped)-1]
+		b.Open, b.High, b.Low, b.Close, b.Volume = last.Open, last.High, last.Low, last.Close, last.Volume
+		return
+	}
+	px := s.curPx
+	if len(s.tbuf) > 0 {
+		px = s.tbuf[len(s.tbuf)-1].Last
+	}
+	b.Open, b.High, b.Low, b.Close, b.Volume = px, px, px, px, 0
+}
+
+func (pe *portfolioEngine) partialBar(s *pSym, k int) (start, end bool) {
+	b := s.bars[k]
+	start = pe.cfg.From > 0 && pe.cfg.From > b.Start
+	end = pe.cfg.To > 0 && pe.cfg.To < b.Start+pe.span
+	return start, end
+}
+
 // handleTick 处理一笔行情：跨日采样 → 撮合挂单 → 出场判定 → OnTick。
 func (pe *portfolioEngine) handleTick(s *pSym, ev *pEvent) {
 	t := ev.tick
@@ -507,12 +570,12 @@ func (pe *portfolioEngine) handleTick(s *pSym, ev *pEvent) {
 	}
 	pe.execOrders(s, t)
 	pe.checkExitTick(s, t)
-	pe.str.OnTick(&portfolioCtx{
-		e: pe, sym: s, k: ev.barK, tick: &t,
-		now: pe.tickNow(s, int64(t.Ts), ev.gap),
-	})
 	s.lastTickTs = int64(t.Ts)
 	s.lastTick = t
+	pe.str.OnTick(&portfolioCtx{
+		e: pe, sym: s, k: ev.barK, tick: &t, history: pe.historyView(),
+		now: pe.tickNow(s, int64(t.Ts), ev.gap),
+	})
 	pe.curTs = 0
 }
 
@@ -525,11 +588,13 @@ func (pe *portfolioEngine) finishBar(s *pSym, k int) {
 	pe.advanceAxisDay(d, float64(b.Start+pe.span))
 	pe.curTs = 0
 	s.curPx = b.Close
-	if !s.barHadTick && !s.book.empty() {
+	partialStart, partialEnd := pe.partialBar(s, k)
+	if !partialStart && !partialEnd && !s.barHadTick && !s.book.empty() {
 		pe.exitOnBarGap(s, k)
 	}
 	s.barHadTick = false
 	s.closedK = k
+	pe.history = nil
 }
 
 // tickNow 空窗 tick 的回调时点：所属空窗窗口的起点（恒不晚于行情时刻）。
@@ -622,7 +687,11 @@ func (pe *portfolioEngine) ticksOfRange(s *pSym, from, to int64) []Tick {
 	if ts == nil {
 		return []Tick{}
 	}
-	return ts
+	if _, ok := s.feed.(*TDFeed); ok {
+		return ts // TDFeed.Ticks already returns an owned slice.
+	}
+	// Other symbols can query a shared feed before this window is consumed.
+	return slices.Clone(ts)
 }
 
 // ---- 撮合 ----
@@ -880,6 +949,7 @@ func (pe *portfolioEngine) doEnter(s *pSym, px float64, dir Dir, stop, target, l
 		feeOpen: fee, openedDay: pe.dayNow(s), contract: s.contract,
 	})
 	s.refreshPos()
+	pe.history = nil
 	return true
 }
 
@@ -966,6 +1036,7 @@ func (pe *portfolioEngine) exitStops(s *pSym, t Tick) {
 	}
 	if n > 0 {
 		s.refreshPos()
+		pe.history = nil
 	}
 }
 
@@ -998,6 +1069,7 @@ func (pe *portfolioEngine) exitTargets(s *pSym, t Tick) {
 	}
 	if n > 0 {
 		s.refreshPos()
+		pe.history = nil
 	}
 }
 
@@ -1052,6 +1124,7 @@ func (pe *portfolioEngine) exitOnBarGap(s *pSym, k int) {
 		*sl = kept
 	}
 	s.refreshPos()
+	pe.history = nil
 
 	for _, dir := range []int{1, -1} {
 		sl := s.book.slice(dir)
@@ -1081,6 +1154,7 @@ func (pe *portfolioEngine) exitOnBarGap(s *pSym, k int) {
 		}
 	}
 	s.refreshPos()
+	pe.history = nil
 	pe.warns = append(pe.warns, fmt.Sprintf("%s: bar %d 无 tick，出场判定回退到 bar 高低价", s.code, b.Start))
 }
 
@@ -1109,6 +1183,7 @@ func (pe *portfolioEngine) closeLots(s *pSym, t Tick, dir int, lots float64, rea
 		pe.bookTrade(s, t, l, pe.fillDir(s, t, dir, l.lots), reason)
 	}
 	s.refreshPos()
+	pe.history = nil
 }
 
 func (pe *portfolioEngine) partLots(s *pSym, dir int, frac float64) float64 {
@@ -1262,7 +1337,7 @@ func dailyReturnsSamples(samples []eqSample, init float64) []float64 {
 	prev := init
 	for _, d := range days {
 		eq := last[d]
-		if prev > 0 && eq > 0 {
+		if prev > 0 {
 			out = append(out, eq/prev-1)
 			prev = eq
 		}

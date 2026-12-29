@@ -37,6 +37,11 @@ func (a *liveBarAgg) Push(t Tick) (closed *Bar, cur *Bar) {
 		a.lastDay = t.TradingDay
 	}
 	if inc <= 0 {
+		if a.has && int64(t.Ts)/a.period*a.period > a.cur.Start {
+			closed := a.cur
+			a.has = false
+			return &closed, nil
+		}
 		return nil, a.current()
 	}
 

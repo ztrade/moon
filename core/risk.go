@@ -71,7 +71,7 @@ func DailyReturns(bars []Bar, equity []float64, init float64, end DailyReturnsEn
 		}
 		// bars[i-1] 是上一交易日的最后一根
 		dayEnd := equity[i-1]
-		if prev > 0 && dayEnd > 0 {
+		if prev > 0 {
 			out = append(out, dayEnd/prev-1)
 			prev = dayEnd
 		}
@@ -91,17 +91,17 @@ func DailyReturns(bars []Bar, equity []float64, init float64, end DailyReturnsEn
 			chain = append(chain, x.Eq)
 		}
 		for _, eq := range chain {
-			if prev > 0 && eq > 0 {
+			if prev > 0 {
 				out = append(out, eq/prev-1)
 				prev = eq
 			}
 		}
-		if prev > 0 && final > 0 {
+		if prev > 0 {
 			out = append(out, final/prev-1)
 		}
 		return out
 	}
-	if prev > 0 && final > 0 {
+	if prev > 0 {
 		out = append(out, final/prev-1)
 	}
 	return out
@@ -115,7 +115,7 @@ func DailyReturns(bars []Bar, equity []float64, init float64, end DailyReturnsEn
 func CalcRisk(daily []float64, maxDD float64) RiskStats {
 	n := len(daily)
 	if n == 0 {
-		return RiskStats{}
+		return RiskStats{MaxDD: maxDD}
 	}
 	sum, win, active := 0.0, 0, 0
 	for _, r := range daily {

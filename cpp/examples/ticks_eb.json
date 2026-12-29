@@ -1,0 +1,16 @@
+{
+  "ticks": [
+    {"ts": "2026-08-03 10:00:00", "last": 8200, "symbol": "eb", "trading_day": "20260803", "volume": 1,
+     "bids": [{"px": 8199, "vol": 20}], "asks": [{"px": 8201, "vol": 20}]},
+    {"ts": "2026-08-03 10:00:30", "last": 8202, "symbol": "eb", "trading_day": "20260803", "volume": 2,
+     "bids": [{"px": 8200, "vol": 20}], "asks": [{"px": 8202, "vol": 20}]},
+    {"ts": "2026-08-03 10:01:00", "last": 8210, "symbol": "eb", "trading_day": "20260803", "volume": 3,
+     "bids": [{"px": 8209, "vol": 20}], "asks": [{"px": 8211, "vol": 20}]},
+    {"ts": "2026-08-03 10:01:30", "last": 8212, "symbol": "eb", "trading_day": "20260803", "volume": 4,
+     "bids": [{"px": 8210, "vol": 20}], "asks": [{"px": 8212, "vol": 20}]},
+    {"ts": "2026-08-03 10:02:00", "last": 8220, "symbol": "eb", "trading_day": "20260803", "volume": 5,
+     "bids": [{"px": 8219, "vol": 20}], "asks": [{"px": 8221, "vol": 20}]},
+    {"ts": "2026-08-03 10:02:30", "last": 8222, "symbol": "eb", "trading_day": "20260803", "volume": 6,
+     "bids": [{"px": 8220, "vol": 20}], "asks": [{"px": 8222, "vol": 20}]}
+  ]
+}

@@ -132,29 +132,33 @@ type Fill struct {
 	Realized   float64   `json:"realized"`
 	Reason     string    `json:"reason"`
 	StrategyID string    `json:"strategy_id,omitempty"`
+	Tag        string    `json:"tag,omitempty"`
 }
 
 // BrokerPosition 柜台持仓明细（含今昨仓与冻结量，供平今/平昨拆分用）。
 //
 // 价格均为每手名义价，PnL 不再乘乘数。
 type BrokerPosition struct {
-	Symbol      string  `json:"symbol"`
-	LongQty     int     `json:"long_qty"`
-	ShortQty    int     `json:"short_qty"`
-	LongToday   int     `json:"long_today"`
-	ShortToday  int     `json:"short_today"`
-	LongYd      int     `json:"long_yd"`
-	ShortYd     int     `json:"short_yd"`
-	LongFrozen  int     `json:"long_frozen"`
-	ShortFrozen int     `json:"short_frozen"`
-	LongAvg     float64 `json:"long_avg"`
-	ShortAvg    float64 `json:"short_avg"`
-	Last        float64 `json:"last"`
-	Realized    float64 `json:"realized"`
-	Unrealized  float64 `json:"unrealized"`
-	Multiplier  float64 `json:"multiplier"`
-	StopPrice   float64 `json:"stop_price,omitempty"`
-	TakePrice   float64 `json:"take_price,omitempty"`
+	// Possible additional exposure until a fresh position query resolves overlapping executions.
+	UnconfirmedLong  int     `json:"unconfirmed_long,omitempty"`
+	UnconfirmedShort int     `json:"unconfirmed_short,omitempty"`
+	Symbol           string  `json:"symbol"`
+	LongQty          int     `json:"long_qty"`
+	ShortQty         int     `json:"short_qty"`
+	LongToday        int     `json:"long_today"`
+	ShortToday       int     `json:"short_today"`
+	LongYd           int     `json:"long_yd"`
+	ShortYd          int     `json:"short_yd"`
+	LongFrozen       int     `json:"long_frozen"`
+	ShortFrozen      int     `json:"short_frozen"`
+	LongAvg          float64 `json:"long_avg"`
+	ShortAvg         float64 `json:"short_avg"`
+	Last             float64 `json:"last"`
+	Realized         float64 `json:"realized"`
+	Unrealized       float64 `json:"unrealized"`
+	Multiplier       float64 `json:"multiplier"`
+	StopPrice        float64 `json:"stop_price,omitempty"`
+	TakePrice        float64 `json:"take_price,omitempty"`
 }
 
 // TotalQty 返回多空合计持仓手数。
@@ -218,7 +222,18 @@ type BrokerEvent struct {
 	Message        string
 	CancelFinished bool
 	OrderKeys      []string
-	SyncedAt       time.Time
+	// SyncedAt is the local query start time for EventPositions and
+	// EventOrdersSynced. Position adapters should populate it so the engine
+	// can order a snapshot relative to fills and order acknowledgements.
+	SyncedAt time.Time
+	// PositionResponseAt is when the adapter received the final EventPositions
+	// response. A query can include executions between SyncedAt and this time.
+	// Leave it zero to use the time the engine receives the event.
+	PositionResponseAt time.Time
+	// PositionAsOf is the actual broker sampling time, if supplied by the source.
+	PositionAsOf time.Time
+	// PositionDay is the broker trading day of the position query when available.
+	PositionDay int
 }
 
 // QuoteFeed 实时行情源。Start 返回后行情通过 out 推送，直到 ctx 取消或
@@ -371,6 +386,11 @@ type LiveConfig struct {
 	FeedFailureTimeout time.Duration
 	// MaxTickAge 报价新鲜度上限：超过该时长未收到新 tick 时拒绝非风控下单，默认 5s。
 	MaxTickAge time.Duration
+	// DefaultTag 策略动作（Enter/Exit/SetStops）使用的默认归属标签。
+	// 标签本身是不透明字符串，含义由上层调用方决定；空字符串保持旧的单组行为。
+	DefaultTag string
+	// ExternalTag 手动下单、无归属标签的柜台成交以及对账补出的持仓使用的标签。
+	ExternalTag string
 }
 
 // LogEntry 实盘日志行。
@@ -407,18 +427,19 @@ const (
 // LiveEvent 供盯盘界面/告警/外部监控消费的事件。Events() 通道满时会丢弃
 // 事件（不阻塞交易循环）；界面可以轮询 Snapshot() 拿完整状态。
 type LiveEvent struct {
-	Type      LiveEventKind `json:"type"`
-	Time      time.Time     `json:"time"`
-	Key       string        `json:"key,omitempty"`
-	Symbol    string        `json:"symbol,omitempty"`
-	Tick      *Tick         `json:"tick,omitempty"`
-	Bar       *Bar          `json:"bar,omitempty"`
-	Order     *Order        `json:"order,omitempty"`
-	Fill      *Fill         `json:"fill,omitempty"`
-	Positions []BrokerPosition
-	Account   *Account
-	Message   string `json:"message,omitempty"`
-	Level     string `json:"level,omitempty"`
+	Type         LiveEventKind `json:"type"`
+	Time         time.Time     `json:"time"`
+	Key          string        `json:"key,omitempty"`
+	Symbol       string        `json:"symbol,omitempty"`
+	Tick         *Tick         `json:"tick,omitempty"`
+	Bar          *Bar          `json:"bar,omitempty"`
+	Order        *Order        `json:"order,omitempty"`
+	Fill         *Fill         `json:"fill,omitempty"`
+	Positions    []BrokerPosition
+	PositionTags []PositionTag
+	Account      *Account
+	Message      string `json:"message,omitempty"`
+	Level        string `json:"level,omitempty"`
 }
 
 // LiveRiskState 风控运行状态（供监控快照）。
@@ -453,6 +474,20 @@ type LiveNetPosition struct {
 	Lots   float64 `json:"lots"`
 }
 
+// PositionTag 某个合约下按归属标签分组的持仓与止损止盈。
+// 标签是调用方定义的不透明分组，例如策略、手动或外部客户端。
+type PositionTag struct {
+	Key       string  `json:"key"`
+	Symbol    string  `json:"symbol"`
+	Tag       string  `json:"tag"`
+	LongQty   int     `json:"long_qty"`
+	ShortQty  int     `json:"short_qty"`
+	LongAvg   float64 `json:"long_avg,omitempty"`
+	ShortAvg  float64 `json:"short_avg,omitempty"`
+	StopPrice float64 `json:"stop_price"`
+	TakePrice float64 `json:"take_price"`
+}
+
 // LiveSnapshot 实盘引擎的一致状态副本，供 GUI/盯盘轮询。
 type LiveSnapshot struct {
 	Time         time.Time         `json:"time"`
@@ -466,6 +501,7 @@ type LiveSnapshot struct {
 	Quotes       []LiveQuote       `json:"quotes"`
 	Bars         map[string][]Bar  `json:"bars"`
 	Positions    []BrokerPosition  `json:"positions"`
+	PositionTags []PositionTag     `json:"position_tags,omitempty"`
 	NetPositions []LiveNetPosition `json:"net_positions"`
 	Orders       []Order           `json:"orders"`
 	Fills        []Fill            `json:"fills"`

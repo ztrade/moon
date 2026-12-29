@@ -373,12 +373,20 @@ bt -dump-spec > specs/specs.json             # 导出内置表作为模板
   `Synced()` 关闭，全部满足后才启动行情与策略，超时拒绝启动。这样不会在柜台
   查询回来前按空持仓/初始权益算手数和风控。启动失败会复位 `started/ready` 允许
   同一引擎重试；对账超时保持柜台连接以继续查询。查询回来的当日历史成交
-  （`EventFills`）只补录历史，不重复改持仓/资金。
-- **保护价与策略状态持久化**：`LiveConfig.StatePath` 保存本地持仓簿、每笔
-  止损/止盈与实现 `StatefulStrategy` 的策略内部状态（原子写 JSON）；策略状态在
-  `Init` 之后立即恢复，持仓数据在首次柜台持仓快照到达时按实际持仓数量恢复，
-  持仓已被平掉则丢弃旧保护价，不会套到新仓位上。策略状态恢复失败会拒绝启动，
-  避免带着不一致状态交易。
+  （`EventFills`）中，不属于当前实时订单的历史记录只补录成交/委托历史；若属于
+  当前跟踪订单且有未入账成交，则走正常成交路径补记并释放订单预留，重复查询按
+  成交 ID 去重。
+- **归属标签隔离**：`LiveConfig.DefaultTag` / `ExternalTag` 是不透明归属标签。
+  策略动作、手动/外部委托以及柜台对账补出的仓按标签维护独立 lot，止损止盈、
+  可平量、触发平仓、止损冷却与持久化状态都按标签隔离；策略 `Context.Position` /
+  `PositionOf` 只暴露默认标签仓位。空标签是合法分组且与旧状态文件兼容。
+  提供 `SetStopsForTag`、`PositionTags` 与 `Snapshot().PositionTags`，moon 不解释
+  标签业务含义，由上层定义（supermoon 使用 `strategy` / `manual`）。
+- **保护价与策略状态持久化**：`LiveConfig.StatePath` 保存本地持仓簿、每笔 lot
+  的归属标签、止损/止盈与实现 `StatefulStrategy` 的策略内部状态（原子写 JSON）；
+  策略状态在 `Init` 之后立即恢复，持仓数据在首次柜台持仓快照到达时按实际持仓
+  数量恢复，持仓已被平掉则丢弃旧保护价，不会套到新仓位上。策略状态恢复失败会
+  拒绝启动，避免带着不一致状态交易。
 - **行情与 bar**：`QuoteFeed` 推来的 tick 按 `Spec.Mult` 已是每手名义价；
   `liveBarAgg` 用与 `AggregateTicks` 相同的口径逐 tick 合成 bar（成交量增量
   才参与 OHLC、交易日/负增量重置、首条基准、整周期无成交不产 bar）。
@@ -392,8 +400,19 @@ bt -dump-spec > specs/specs.json             # 导出内置表作为模板
   未成交按 `StopChaseMs/StopChaseMax/StopChaseMaxSlipTicks` 自动撤单追价；
   同一合约同一方向只保留一条保护性平仓链，避免重复发单。
 - **持仓/资金对账**：成交先更新本地持仓簿与回合 `Trade`（含手续费、R、出场原因），
-  柜台 `EventPositions/EventAccount` 到达时以柜台为权威重建今昨仓/均价/冻结量，
-  并校准本地持仓。上期所/能源中心平仓按今昨仓自动拆成平今/平昨两笔。
+  柜台 `EventPositions/EventAccount` 到达时以柜台为权威校准今昨仓/均价/冻结量。
+  对账按方向、今昨仓和标签匹配 `EventOrder` / `EventPositions` / `EventFill`：
+  支持分笔成交与部分快照覆盖、旧快照晚到、外部开平仓与本地成交交错、组合快照
+  边际成本反推、快照冻结量与未入账委托预留核销；拒绝/撤销委托只在对应快照冻结
+  确实包含该委托时释放，避免误清外部冻结量。上期所/能源中心平仓按今昨仓自动拆成
+  平今/平昨两笔；本地平仓标签只扣本标签，手动/外部平仓在自身不足时才可跨标签
+  fallback，且目标日期/数量与活动委托互斥。历史成交补录与实时成交按成交 ID 去重。
+  CTP 的 `EventPositions.SyncedAt` 记录查询发起时间。成交发生在查询期间时，
+  已对账的合约沿用成交后的状态，等下一次查询校准。若是首次查询，启动流程会
+  等待该合约取得有效快照，超时沿用现有的启动重试机制。查询早于委托确认时，不用该快照
+  推断此委托的冻结量。自定义 Broker 填写同一字段即可提供这一时序信息。
+- **回调视图隔离**：每次 `OnTick` / `OnBar` 分配独立 `Context`，`OnTick` 的
+  `Context.Tick()` 返回独立行情副本；策略保存旧视图不会在后续回调被覆盖。
 - **风控**：初始对账完成前不启动策略/风控计算；日内亏损上限、单笔最大手数、单品种持仓上限、报价偏离阈值、单笔亏损
   （点数或权益比例）、只减仓、止损冷却与单日止损停跑；触发全局风控时停策略、
   撤全部活动委托并超价平仓。`ReadOnly` 模式只跑行情与策略回调，拒绝任何下单。
@@ -410,9 +429,10 @@ bt -dump-spec > specs/specs.json             # 导出内置表作为模板
   报价新鲜度。风控/全平登记到 `ForceChase` 待平仓链：行情异常/报价过期时不使用
   缓存价报单，恢复后按新 tick 报单并自动撤单追价。
 - **盯盘/监控边界**：界面/告警只读 `LiveEngine.Snapshot()`（行情、K 线、持仓、
-  委托、成交、回合、资金、风控、信号、日志）或消费 `LiveEngine.Events()`；
-  手动干预走 `PlaceManualOrder/ManualTrade/CancelOrder/FlattenAll/SetStops/
-  SetReduceOnly/TriggerRiskStop/ResetRisk`。交易状态在引擎内，界面可替换/无界面。
+  按标签持仓、委托、成交、回合、资金、风控、信号、日志）或消费
+  `LiveEngine.Events()`；手动干预走 `PlaceManualOrder/ManualTrade/CancelOrder/
+  FlattenAll/SetStops/SetStopsForTag/SetReduceOnly/TriggerRiskStop/ResetRisk`，
+  按标签查询用 `PositionTags`。交易状态在引擎内，界面可替换/无界面。
 
 ### 7.2 ★ 回测与实盘之间仍有一处语义差异
 

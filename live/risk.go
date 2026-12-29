@@ -3,6 +3,7 @@ package live
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 )
@@ -40,6 +41,39 @@ func (e *LiveEngine) positionQtyLocked(sym *liveSymbol, dir int) int {
 	return n
 }
 
+func (e *LiveEngine) tagsForDirectionLocked(sym *liveSymbol, dir int) []string {
+	s := sym.book.slice(dir)
+	seen := make(map[string]bool)
+	var tags []string
+	for _, l := range *s {
+		if l.lots <= 1e-9 || seen[l.tag] {
+			continue
+		}
+		seen[l.tag] = true
+		tags = append(tags, l.tag)
+	}
+	return tags
+}
+
+func (e *LiveEngine) scopeQtyLocked(sym *liveSymbol, dir int, tag string) int {
+	if tag == tagAll {
+		return e.positionQtyLocked(sym, dir)
+	}
+	n := int(math.Floor(sym.book.lotsByTag(dir, tag) + 1e-9))
+	if n > 0 {
+		return n
+	}
+	// Fallback when the local book has not been seeded yet but the broker
+	// position exists and no tag split can be derived.
+	if sym.book.empty() && sym.hasPos {
+		if dir > 0 {
+			return sym.pos.LongQty
+		}
+		return sym.pos.ShortQty
+	}
+	return 0
+}
+
 func (e *LiveEngine) checkLiveExitsLocked(sym *liveSymbol, t Tick) {
 	if sym.book.empty() && sym.pos.TotalQty() == 0 {
 		return
@@ -57,36 +91,58 @@ func (e *LiveEngine) checkLiveExitsLocked(sym *liveSymbol, t Tick) {
 		}
 	}
 
-	longStopped, shortStopped := false, false
-	for i := range sym.book.long {
-		l := &sym.book.long[i]
-		if l.born == sym.tickSeq || l.stop <= 0 || t.Last > l.stop {
+	longStopped := make(map[string]bool)
+	for _, tag := range e.tagsForDirectionLocked(sym, 1) {
+		if e.pendingExitForSideTagLocked(sym, Sell, tag) != nil {
+			longStopped[tag] = true
 			continue
 		}
-		qty := e.positionQtyLocked(sym, 1)
-		if qty > 0 && e.triggerPositionExitLocked(sym, Sell, qty, "止损", l.stop) {
-			longStopped = true
+		var level float64
+		for i := range sym.book.long {
+			l := &sym.book.long[i]
+			if l.tag != tag || l.born == sym.tickSeq || l.stop <= 0 || t.Last > l.stop {
+				continue
+			}
+			level = l.stop
+			break
 		}
-		break
+		if level > 0 {
+			qty := e.scopeQtyLocked(sym, 1, tag)
+			if qty > 0 && e.triggerPositionExitTagLocked(sym, Sell, qty, "止损", level, tag) {
+				longStopped[tag] = true
+			}
+		}
 	}
-	for i := range sym.book.short {
-		l := &sym.book.short[i]
-		if l.born == sym.tickSeq || l.stop <= 0 || t.Last < l.stop {
+	for _, tag := range e.tagsForDirectionLocked(sym, -1) {
+		if e.pendingExitForSideTagLocked(sym, Buy, tag) != nil {
 			continue
 		}
-		qty := e.positionQtyLocked(sym, -1)
-		if qty > 0 && e.triggerPositionExitLocked(sym, Buy, qty, "止损", l.stop) {
-			shortStopped = true
+		var level float64
+		for i := range sym.book.short {
+			l := &sym.book.short[i]
+			if l.tag != tag || l.born == sym.tickSeq || l.stop <= 0 || t.Last < l.stop {
+				continue
+			}
+			level = l.stop
+			break
 		}
-		break
+		if level > 0 {
+			qty := e.scopeQtyLocked(sym, -1, tag)
+			if qty > 0 {
+				e.triggerPositionExitTagLocked(sym, Buy, qty, "止损", level, tag)
+			}
+		}
 	}
 
-	if !longStopped {
+	for _, tag := range e.tagsForDirectionLocked(sym, 1) {
+		if longStopped[tag] || e.pendingExitForSideTagLocked(sym, Sell, tag) != nil {
+			continue
+		}
 		var want int
 		var level float64
 		for i := range sym.book.long {
 			l := &sym.book.long[i]
-			if l.born == sym.tickSeq || l.target <= 0 || t.Last < l.target {
+			if l.tag != tag || l.born == sym.tickSeq || l.target <= 0 || t.Last < l.target {
 				continue
 			}
 			if level == 0 {
@@ -94,21 +150,24 @@ func (e *LiveEngine) checkLiveExitsLocked(sym *liveSymbol, t Tick) {
 			}
 			want += int(targetLotsOfLive(l.lots, e.cfg.TargetFrac))
 		}
-		if want > 0 && e.triggerPositionExitLocked(sym, Sell, want, "止盈", level) {
+		if want > 0 && e.triggerPositionExitTagLocked(sym, Sell, want, "止盈", level, tag) {
 			for i := range sym.book.long {
 				l := &sym.book.long[i]
-				if l.target > 0 && t.Last >= l.target {
+				if l.tag == tag && l.target > 0 && t.Last >= l.target {
 					l.target = 0
 				}
 			}
 		}
 	}
-	if !shortStopped {
+	for _, tag := range e.tagsForDirectionLocked(sym, -1) {
+		if e.pendingExitForSideTagLocked(sym, Buy, tag) != nil {
+			continue
+		}
 		var want int
 		var level float64
 		for i := range sym.book.short {
 			l := &sym.book.short[i]
-			if l.born == sym.tickSeq || l.target <= 0 || t.Last > l.target {
+			if l.tag != tag || l.born == sym.tickSeq || l.target <= 0 || t.Last > l.target {
 				continue
 			}
 			if level == 0 {
@@ -116,10 +175,10 @@ func (e *LiveEngine) checkLiveExitsLocked(sym *liveSymbol, t Tick) {
 			}
 			want += int(targetLotsOfLive(l.lots, e.cfg.TargetFrac))
 		}
-		if want > 0 && e.triggerPositionExitLocked(sym, Buy, want, "止盈", level) {
+		if want > 0 && e.triggerPositionExitTagLocked(sym, Buy, want, "止盈", level, tag) {
 			for i := range sym.book.short {
 				l := &sym.book.short[i]
-				if l.target > 0 && t.Last <= l.target {
+				if l.tag == tag && l.target > 0 && t.Last <= l.target {
 					l.target = 0
 				}
 			}
@@ -139,16 +198,23 @@ func targetLotsOfLive(lots, frac float64) float64 {
 }
 
 func (e *LiveEngine) triggerPositionExitLocked(sym *liveSymbol, side Side, qty int, reason string, level float64) bool {
+	return e.triggerPositionExitTagLocked(sym, side, qty, reason, level, tagAll)
+}
+
+func (e *LiveEngine) triggerPositionExitTagLocked(sym *liveSymbol, side Side, qty int, reason string, level float64, tag string) bool {
 	if qty <= 0 {
 		return false
 	}
-	throttleKey := sym.key + ":" + side.String() + ":" + reason
+	throttleKey := sym.key + ":" + side.String() + ":" + reason + ":" + tag
 	if last, ok := e.riskExitAt[throttleKey]; ok && time.Since(last) < 2*time.Second {
 		return false
 	}
-	started, err := e.startPendingExitLocked(sym, side, qty, reason, level)
+	started, err := e.startPendingExitLocked(sym, side, qty, reason, level, tag)
 	if err != nil {
 		e.riskExitAt[throttleKey] = time.Now()
+		if started {
+			return true
+		}
 		e.logLocked("error", "%s %s触发 %.2f，平仓失败：%v", sym.key, reason, level, err)
 		return false
 	}
@@ -158,8 +224,8 @@ func (e *LiveEngine) triggerPositionExitLocked(sym *liveSymbol, side Side, qty i
 	return started
 }
 
-func pendingExitKey(key string, side Side, reason string) string {
-	return key + ":" + side.String() + ":" + reason
+func pendingExitKey(key string, side Side, reason, tag string) string {
+	return key + ":" + side.String() + ":" + reason + ":" + tag
 }
 
 func (e *LiveEngine) pendingExitForSideLocked(sym *liveSymbol, side Side) *livePendingExit {
@@ -171,52 +237,268 @@ func (e *LiveEngine) pendingExitForSideLocked(sym *liveSymbol, side Side) *liveP
 	return nil
 }
 
-func (e *LiveEngine) hasWorkingCloseLocked(sym *liveSymbol, side Side) bool {
+func (e *LiveEngine) pendingExitForSideTagLocked(sym *liveSymbol, side Side, tag string) *livePendingExit {
+	for _, p := range e.pendingExits {
+		if p.Key != sym.key || p.Side != side {
+			continue
+		}
+		if p.Tag == tagAll || p.Tag == tag {
+			return p
+		}
+	}
+	return nil
+}
+
+func (e *LiveEngine) orderTagMatchesScopeLocked(orderID, scope string) bool {
+	if scope == tagAll {
+		return true
+	}
+	meta := e.orderMetaForIDLocked(orderID)
+	if meta == nil {
+		return scope == ""
+	}
+	return meta.tag == scope
+}
+
+// fallbackCloseSpillsOwnTagLocked reports whether fallback close orders for
+// tag exceed the tag's own lots in the targeted bucket. If they fit inside the
+// tag's own inventory they must not block another tag's close/stop.
+func (e *LiveEngine) fallbackCloseSpillsOwnTagLocked(sym *liveSymbol, tag string, side Side, offset Offset) bool {
+	switch offset {
+	case OffsetCloseToday, OffsetCloseYesterday:
+		ownToday, ownYd, found := e.bookDateQtyLocked(sym, side, tag, false)
+		own := ownYd
+		if offset == OffsetCloseToday {
+			own = ownToday
+		}
+		committed := 0
+		for _, other := range e.orders {
+			if other.Symbol != sym.contract || other.Side != side || other.Offset != offset {
+				continue
+			}
+			meta := e.orderMetaForIDLocked(other.ID)
+			if meta == nil || meta.tag != tag || !meta.fallbackClose {
+				continue
+			}
+			committed += e.closeOrderCommittedQtyLocked(other)
+		}
+		return !found || committed > own
+	default:
+		dir := -1
+		if side == Sell {
+			dir = 1
+		}
+		own := sym.book.lotsByTag(dir, tag)
+		committed := 0
+		for _, other := range e.orders {
+			if other.Symbol != sym.contract || other.Side != side || !other.Offset.IsClose() {
+				continue
+			}
+			meta := e.orderMetaForIDLocked(other.ID)
+			if meta == nil || meta.tag != tag || !meta.fallbackClose {
+				continue
+			}
+			committed += e.closeOrderCommittedQtyLocked(other)
+		}
+		return float64(committed) > own+1e-9
+	}
+}
+
+// orderConflictsScopeLocked reports whether an existing close order blocks a
+// close for scope. Same-tag, global (tagAll) and unknown orders always block.
+// A manual/external fallback order from another tag only blocks if it spills
+// beyond its own tag's lots and targets a bucket that scope also holds.
+func (e *LiveEngine) orderConflictsScopeLocked(sym *liveSymbol, o Order, side Side, scope string) bool {
+	if scope == tagAll {
+		return true
+	}
+	meta := e.orderMetaForIDLocked(o.ID)
+	if meta == nil {
+		return true
+	}
+	if meta.tag == scope || meta.tag == tagAll {
+		return true
+	}
+	if !meta.fallbackClose {
+		return false
+	}
+	if !e.fallbackCloseSpillsOwnTagLocked(sym, meta.tag, side, o.Offset) {
+		return false
+	}
+	switch o.Offset {
+	case OffsetCloseToday:
+		today, _, _ := e.bookDateQtyLocked(sym, side, scope, false)
+		return today > 0
+	case OffsetCloseYesterday:
+		_, yesterday, _ := e.bookDateQtyLocked(sym, side, scope, false)
+		return yesterday > 0
+	default:
+		return true
+	}
+}
+
+func (e *LiveEngine) workingCloseQtyForScopeLocked(sym *liveSymbol, side Side, scope string) int {
+	total := 0
+	remaining := book{long: slices.Clone(sym.book.long), short: slices.Clone(sym.book.short)}
+	dir := -1
+	if side == Sell {
+		dir = 1
+	}
+	day := e.tradingDayNum
+	if sym.lastDay != 0 {
+		day = sym.lastDay
+	}
 	for _, o := range e.orders {
 		if o.Symbol != sym.contract || o.Side != side || !o.Offset.IsClose() {
 			continue
 		}
-		if IsActiveOrderStatus(o.Status) && o.Filled < o.Qty {
+		committed := e.closeOrderCommittedQtyLocked(o)
+		if committed <= 0 {
+			continue
+		}
+		meta := e.orderMetaForIDLocked(o.ID)
+		if meta == nil || scope == tagAll {
+			total += committed
+			continue
+		}
+		lots := remaining.takeTagFiltered(dir, float64(committed), meta.tag, meta.fallbackClose, closeDateFilter(o.Offset, day))
+		for _, l := range lots {
+			if l.tag == scope {
+				total += int(l.lots)
+			}
+		}
+	}
+	return total
+}
+
+func (e *LiveEngine) hasWorkingCloseLocked(sym *liveSymbol, side Side, scope string) bool {
+	for _, o := range e.orders {
+		if o.Symbol != sym.contract || o.Side != side || !o.Offset.IsClose() {
+			continue
+		}
+		if !IsActiveOrderStatus(o.Status) || o.Filled >= o.Qty {
+			continue
+		}
+		if e.orderConflictsScopeLocked(sym, o, side, scope) {
 			return true
 		}
 	}
 	return false
 }
 
-func (e *LiveEngine) startPendingExitLocked(sym *liveSymbol, side Side, qty int, reason string, level float64) (bool, error) {
+func (e *LiveEngine) availableCloseQtyForScopeLocked(sym *liveSymbol, side Side, scope string) int {
+	available := e.availableCloseQtyLocked(sym, side)
+	if available <= 0 {
+		return 0
+	}
+	if scope == tagAll {
+		return available
+	}
+	dir := -1
+	if side == Sell {
+		dir = 1
+	}
+	owned := int(math.Floor(sym.book.lotsByTag(dir, scope) + 1e-9))
+	scopeFree := owned - e.workingCloseQtyForScopeLocked(sym, side, scope)
+	if scopeFree < 0 {
+		scopeFree = 0
+	}
+	allToday, allYd := e.closeDateTotalsLocked(sym, side)
+	usedToday, usedYd := e.usedCloseDateQtyLocked(sym, side)
+	freeAllToday, freeAllYd := allToday-usedToday, allYd-usedYd
+	if freeAllToday < 0 {
+		freeAllToday = 0
+	}
+	if freeAllYd < 0 {
+		freeAllYd = 0
+	}
+	ownToday, ownYd, found := e.bookDateQtyLocked(sym, side, scope, false)
+	dateFree := freeAllToday + freeAllYd
+	if found {
+		usedOwnToday, usedOwnYd := e.usedCloseDateQtyForScopeLocked(sym, side, scope)
+		ownToday -= usedOwnToday
+		if ownToday < 0 {
+			ownToday = 0
+		}
+		ownYd -= usedOwnYd
+		if ownYd < 0 {
+			ownYd = 0
+		}
+		if ownToday > freeAllToday {
+			ownToday = freeAllToday
+		}
+		if ownYd > freeAllYd {
+			ownYd = freeAllYd
+		}
+		dateFree = ownToday + ownYd
+	}
+	if scopeFree < dateFree {
+		dateFree = scopeFree
+	}
+	if dateFree < available {
+		return dateFree
+	}
+	return available
+}
+
+func (e *LiveEngine) startPendingExitLocked(sym *liveSymbol, side Side, qty int, reason string, level float64, tag string) (bool, error) {
 	if qty <= 0 {
 		return false, nil
 	}
-	if e.pendingExitForSideLocked(sym, side) != nil {
+	if e.pendingExitForSideTagLocked(sym, side, tag) != nil {
 		return false, nil
 	}
-	if e.hasWorkingCloseLocked(sym, side) {
-		return false, nil
+	requested := qty
+	qty = min(qty, e.availableCloseQtyForScopeLocked(sym, side, tag))
+	if qty <= 0 {
+		e.pendingExits[pendingExitKey(sym.key, side, reason, tag)] = &livePendingExit{
+			Key: sym.key, Symbol: sym.contract, Side: side, Reason: reason, Tag: tag,
+			TriggeredAt: time.Now(), StopPrice: level, Initial: requested,
+			Remaining: requested, WaitForCloseQty: true,
+		}
+		return true, nil
+	}
+	if e.hasWorkingCloseLocked(sym, side, tag) {
+		p := &livePendingExit{
+			Key: sym.key, Symbol: sym.contract, Side: side, Reason: reason, Tag: tag,
+			TriggeredAt: time.Now(), StopPrice: level, Initial: requested,
+			Remaining: requested, WaitForCloseQty: true,
+		}
+		e.pendingExits[pendingExitKey(sym.key, side, reason, tag)] = p
+		e.logLocked("warn", "%s %s触发 %.2f，已有活动平仓委托，暂不重复报单，等待其结束后补报",
+			sym.key, reason, level)
+		return true, nil
 	}
 	price, ok := e.aggressiveExitPriceLocked(sym, side)
 	if !ok {
 		return false, fmt.Errorf("%s 尚无行情", sym.key)
 	}
-	if _, err := e.submitCloseOrderLocked(sym, side, price, qty, reason, "risk", true, false, nil); err != nil {
+	ids, err := e.submitCloseOrderLocked(sym, side, price, qty, reason, "risk", true, false, &liveOrderMeta{tag: tag})
+	if err != nil && len(ids) == 0 {
 		return false, err
 	}
 	now := time.Now()
 	p := &livePendingExit{
-		Key:         sym.key,
-		Symbol:      sym.contract,
-		Side:        side,
-		Reason:      reason,
-		StopPrice:   level,
-		TriggeredAt: now,
-		Qty:         qty,
-		Attempts:    1,
-		FirstPrice:  price,
-		LastPrice:   price,
+		Key:             sym.key,
+		Symbol:          sym.contract,
+		Side:            side,
+		Reason:          reason,
+		Tag:             tag,
+		StopPrice:       level,
+		TriggeredAt:     now,
+		Qty:             qty,
+		Initial:         requested,
+		Remaining:       requested,
+		WaitForCloseQty: qty < requested || err != nil,
+		OrderIDs:        append([]string(nil), ids...),
+		Attempts:        1,
+		FirstPrice:      price,
+		LastPrice:       price,
 	}
 	if e.cfg.Risk.StopChaseMs > 0 && e.cfg.Risk.StopChaseMax > 0 {
 		p.NextChaseAt = now.Add(time.Duration(e.cfg.Risk.StopChaseMs) * time.Millisecond)
 	}
-	e.pendingExits[pendingExitKey(sym.key, side, reason)] = p
+	e.pendingExits[pendingExitKey(sym.key, side, reason, tag)] = p
 	if level > 0 {
 		e.logLocked("warn", "%s %s触发 %.2f，超价 %d 跳报单 %d 手 @ %.2f",
 			sym.key, reason, level, e.cfg.Risk.StopSlipTicks, qty, price)
@@ -224,7 +506,16 @@ func (e *LiveEngine) startPendingExitLocked(sym *liveSymbol, side Side, qty int,
 		e.logLocked("warn", "%s %s，超价 %d 跳报单 %d 手 @ %.2f",
 			sym.key, reason, e.cfg.Risk.StopSlipTicks, qty, price)
 	}
-	return true, nil
+	if err != nil {
+		// One leg of a SHFE/INE split was accepted and is now tracked by the
+		// pending exit; the caller learns about the partial failure too.
+		e.logLocked("error", "%s %s触发 %.2f，部分平仓报单失败：%v",
+			sym.key, reason, level, err)
+	}
+	if qty < requested {
+		e.logLocked("warn", "%s %s剩余 %d 手暂不可平，等待解冻", sym.key, reason, requested-qty)
+	}
+	return true, err
 }
 
 func (e *LiveEngine) riskCloseOrdersLocked(p *livePendingExit) []Order {
@@ -235,6 +526,9 @@ func (e *LiveEngine) riskCloseOrdersLocked(p *livePendingExit) []Order {
 			continue
 		}
 		if !o.Offset.IsClose() || o.StrategyID != "risk" || o.Reason != p.Reason {
+			continue
+		}
+		if !e.orderTagMatchesScopeLocked(o.ID, p.Tag) {
 			continue
 		}
 		if !IsActiveOrderStatus(o.Status) || o.Filled >= o.Qty {
@@ -286,6 +580,126 @@ func (e *LiveEngine) clearPendingExitsLocked() {
 	e.pendingExits = make(map[string]*livePendingExit)
 }
 
+// clearFailedPendingExitsLocked clears failed pending exits for one symbol
+// (optionally scoped to a tag). If any matching pending exit is still running
+// it returns an error without clearing anything, independent of map order.
+func (e *LiveEngine) clearFailedPendingExitsLocked(sym *liveSymbol, tag string, all bool) error {
+	var keys []string
+	for key, p := range e.pendingExits {
+		if p == nil || p.Key != sym.key {
+			continue
+		}
+		if !all && tag != tagAll && p.Tag != tag && p.Tag != tagAll {
+			continue
+		}
+		if !p.Failed {
+			return fmt.Errorf("%s 止损平仓进行中，暂不能修改止损线", sym.key)
+		}
+		keys = append(keys, key)
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	for _, key := range keys {
+		delete(e.pendingExits, key)
+	}
+	e.logLocked("warn", "%s 已清除失败的止损追价状态，请确认残留挂单", sym.key)
+	return nil
+}
+
+func (e *LiveEngine) pendingExitMatchesFillLocked(p *livePendingExit, f *Fill) bool {
+	if p == nil || f == nil || strings.TrimSpace(f.OrderID) == "" {
+		return false
+	}
+	o, ok := e.findOrderLocked(f.OrderID)
+	if !ok || o.Symbol != p.Symbol || o.Side != p.Side || o.StrategyID != "risk" || o.Reason != p.Reason {
+		return false
+	}
+	if p.Tag == tagAll {
+		return true
+	}
+	meta := e.orderMetaForIDLocked(o.ID)
+	if meta == nil {
+		return p.Tag == ""
+	}
+	return meta.tag == p.Tag
+}
+
+func (e *LiveEngine) pendingExitClosedQtyLocked(p *livePendingExit) int {
+	if p == nil || len(p.OrderIDs) == 0 {
+		return 0
+	}
+	seen := make(map[string]bool, len(p.OrderIDs))
+	closed := 0
+	for _, id := range p.OrderIDs {
+		o, ok := e.findOrderLocked(id)
+		if !ok {
+			continue
+		}
+		if seen[o.ID] {
+			continue
+		}
+		seen[o.ID] = true
+		filled := o.Filled
+		if q := e.orderFillQty[o.ID]; q > filled {
+			filled = q
+		}
+		if filled > 0 {
+			closed += filled
+		}
+	}
+	if p.Initial > 0 && closed > p.Initial {
+		closed = p.Initial
+	}
+	return closed
+}
+
+func (e *LiveEngine) reconcilePendingExitsLocked(sym *liveSymbol, closing *Fill) {
+	for key, p := range e.pendingExits {
+		if p.Key != sym.key {
+			continue
+		}
+		if p.Initial <= 0 {
+			p.Initial = p.Qty
+		}
+		switch {
+		case len(p.OrderIDs) > 0:
+			// Authoritative progress comes from the orders themselves, so an
+			// order update confirming a partial fill reduces Remaining even
+			// before the per-fill callback arrives.
+			p.Remaining = p.Initial - e.pendingExitClosedQtyLocked(p)
+		case closing != nil && e.pendingExitMatchesFillLocked(p, closing):
+			p.Remaining -= closing.Qty
+		}
+		if p.Remaining <= 0 {
+			for _, o := range e.riskCloseOrdersLocked(p) {
+				if err := e.cancelOrderLocked(o.ID); err != nil {
+					e.logLocked("warn", "%s 撤销%s追价委托 %s 失败：%v", p.Key, p.Reason, o.ID, err)
+				}
+			}
+			delete(e.pendingExits, key)
+			continue
+		}
+		dir := -1
+		if p.Side == Sell {
+			dir = 1
+		}
+		qty := e.scopeQtyLocked(sym, dir, p.Tag)
+		if qty > 0 {
+			if p.Remaining > qty {
+				p.Remaining = qty
+			}
+			continue
+		}
+		for _, o := range e.riskCloseOrdersLocked(p) {
+			if err := e.cancelOrderLocked(o.ID); err != nil {
+				e.logLocked("warn", "%s 撤销%s追价委托 %s 失败：%v", p.Key, p.Reason, o.ID, err)
+			}
+		}
+		delete(e.pendingExits, key)
+	}
+}
+
 func (e *LiveEngine) clearPendingExitsForSymbolLocked(key string) {
 	for k, p := range e.pendingExits {
 		if p.Key == key {
@@ -299,11 +713,20 @@ func (e *LiveEngine) handlePendingOrderLocked(o Order) {
 		return
 	}
 	for _, p := range e.pendingExits {
-		if o.Symbol != p.Symbol || o.Side != p.Side || o.Reason != p.Reason {
+		if o.Symbol != p.Symbol || o.Side != p.Side {
 			continue
 		}
-		if !o.Time.IsZero() && o.Time.Before(p.TriggeredAt.Add(-time.Minute)) {
-			continue
+		owned := slices.Contains(p.OrderIDs, o.ID)
+		if !owned {
+			if o.Reason != p.Reason || !e.orderTagMatchesScopeLocked(o.ID, p.Tag) {
+				continue
+			}
+			if len(p.OrderIDs) > 0 {
+				continue
+			}
+			if !o.Time.IsZero() && o.Time.Before(p.TriggeredAt.Add(-time.Minute)) {
+				continue
+			}
 		}
 		switch o.Status {
 		case OrderFilled:
@@ -357,11 +780,26 @@ func (e *LiveEngine) chasePendingExitsLocked(now time.Time) {
 		if sym == nil {
 			continue
 		}
-		qty := 0
+		dir := -1
 		if p.Side == Sell {
-			qty = e.positionQtyLocked(sym, 1)
-		} else {
-			qty = e.positionQtyLocked(sym, -1)
+			dir = 1
+		}
+		if p.Initial <= 0 {
+			p.Initial = p.Qty
+		}
+		if len(p.OrderIDs) > 0 {
+			p.Remaining = p.Initial - e.pendingExitClosedQtyLocked(p)
+		}
+		if p.Remaining <= 0 {
+			e.cancelRiskCloseOrdersLocked(p)
+			delete(e.pendingExits, key)
+			continue
+		}
+		qty := e.scopeQtyLocked(sym, dir, p.Tag)
+		if p.Remaining > 0 && p.Remaining < qty {
+			qty = p.Remaining
+		} else if p.Remaining <= 0 && qty > 0 {
+			p.Remaining = qty
 		}
 		if qty <= 0 {
 			if p.FlatSince.IsZero() {
@@ -377,7 +815,7 @@ func (e *LiveEngine) chasePendingExitsLocked(now time.Time) {
 		p.FlatSince = time.Time{}
 		p.Qty = qty
 		interval, maxAttempts, chaseEnabled := e.chaseConfigFor(p)
-		if p.Failed || !chaseEnabled {
+		if p.Failed || (!chaseEnabled && !p.WaitForCloseQty) {
 			continue
 		}
 		if e.feedOutage != nil || (e.hasStatus && !e.connected) || !e.tickFreshLocked(sym, now) {
@@ -385,6 +823,9 @@ func (e *LiveEngine) chasePendingExitsLocked(now time.Time) {
 		}
 		active := e.riskCloseOrdersLocked(p)
 		if len(active) > 0 {
+			if !chaseEnabled {
+				continue
+			}
 			if p.CancelSent {
 				if now.Sub(p.CancelAt) < 3*time.Second {
 					continue
@@ -448,37 +889,51 @@ func (e *LiveEngine) chasePendingExitsLocked(now time.Time) {
 		if now.Before(p.NextChaseAt) {
 			continue
 		}
-		if p.Attempts >= maxAttempts {
+		if chaseEnabled && p.Attempts >= maxAttempts {
 			p.Failed = true
 			e.logLocked("error", "%s %s追价次数用尽（%d 次），请手动处理",
 				p.Key, p.Reason, p.Attempts)
 			continue
 		}
-		if e.hasWorkingCloseLocked(sym, p.Side) {
+		if e.hasWorkingCloseLocked(sym, p.Side, p.Tag) {
+			continue
+		}
+		qty = min(qty, e.availableCloseQtyForScopeLocked(sym, p.Side, p.Tag))
+		if qty <= 0 {
 			continue
 		}
 		next, ok := e.aggressiveExitPriceLocked(sym, p.Side)
 		if !ok {
 			continue
 		}
-		if e.slippageExceededLocked(sym, p, next) {
+		if chaseEnabled && e.slippageExceededLocked(sym, p, next) {
 			p.Failed = true
 			e.logLocked("error", "%s %s追价滑点超过 %d 跳，停止追价，请手动处理",
 				p.Key, p.Reason, e.cfg.Risk.StopChaseMaxSlipTicks)
 			continue
 		}
-		if _, err := e.submitCloseOrderLocked(sym, p.Side, next, p.Qty, p.Reason, "risk", true, false, nil); err != nil {
+		ids, err := e.submitCloseOrderLocked(sym, p.Side, next, qty, p.Reason, "risk", true, false, &liveOrderMeta{tag: p.Tag})
+		if err != nil && len(ids) == 0 {
 			e.logLocked("warn", "%s %s追价报单失败：%v", p.Key, p.Reason, err)
 			p.NextChaseAt = now.Add(time.Second)
 			continue
 		}
+		p.OrderIDs = append(p.OrderIDs, ids...)
 		if p.FirstPrice <= 0 {
 			p.FirstPrice = next
 		}
 		p.Attempts++
 		p.LastPrice = next
 		p.NextChaseAt = now.Add(interval)
-		e.logLocked("warn", "%s %s追价第 %d 次：%d 手 @ %.2f", p.Key, p.Reason, p.Attempts, p.Qty, next)
+		p.Remaining = p.Initial - e.pendingExitClosedQtyLocked(p)
+		if chaseEnabled {
+			e.logLocked("warn", "%s %s追价第 %d 次：%d 手 @ %.2f", p.Key, p.Reason, p.Attempts, qty, next)
+		} else {
+			e.logLocked("warn", "%s %s补报剩余 %d 手 @ %.2f", p.Key, p.Reason, qty, next)
+		}
+		if err != nil {
+			e.logLocked("error", "%s %s追价部分报单失败：%v", p.Key, p.Reason, err)
+		}
 	}
 }
 
@@ -487,7 +942,7 @@ func (e *LiveEngine) submitAggressiveExitLocked(sym *liveSymbol, side Side, qty 
 	if !ok {
 		return fmt.Errorf("%s 尚无行情", sym.key)
 	}
-	_, err := e.submitCloseOrderLocked(sym, side, price, qty, reason, "risk", true, false, nil)
+	_, err := e.submitCloseOrderLocked(sym, side, price, qty, reason, "risk", true, false, &liveOrderMeta{tag: tagAll})
 	return err
 }
 
@@ -501,42 +956,54 @@ func (e *LiveEngine) cancelAllWorkingOrdersLocked() {
 
 func (e *LiveEngine) flattenLocked(reason string) {
 	e.clearPendingExitsLocked()
-	now := time.Now()
 	for _, sym := range e.symbols {
-		for _, dir := range []int{1, -1} {
-			qty := e.positionQtyLocked(sym, dir)
-			if qty <= 0 {
-				continue
-			}
-			side := Sell
-			if dir < 0 {
-				side = Buy
-			}
-			p := &livePendingExit{
-				Key: sym.key, Symbol: sym.contract, Side: side, Reason: reason,
-				TriggeredAt: now, Qty: qty, ForceChase: true, NextChaseAt: now,
-			}
-			interval, _, _ := e.chaseConfigFor(p)
-			fresh := e.feedOutage == nil && (!e.hasStatus || e.connected) && e.tickFreshLocked(sym, now)
-			if fresh {
-				price, ok := e.aggressiveExitPriceLocked(sym, side)
-				if ok {
-					if _, err := e.submitCloseOrderLocked(sym, side, price, qty, reason, "risk", true, false, nil); err != nil {
-						e.logLocked("error", "%s 平仓报单失败：%v", sym.key, err)
-					} else {
-						p.Attempts = 1
-						p.FirstPrice = price
-						p.LastPrice = price
-						p.NextChaseAt = now.Add(interval)
-					}
-				} else {
-					e.logLocked("warn", "%s 尚无行情，等待行情恢复后自动平仓", sym.key)
+		e.flattenSymbolLocked(sym, reason)
+	}
+}
+func (e *LiveEngine) flattenSymbolLocked(sym *liveSymbol, reason string) {
+	now := time.Now()
+	for _, dir := range []int{1, -1} {
+		qty := e.positionQtyLocked(sym, dir)
+		if qty <= 0 {
+			continue
+		}
+		side := Sell
+		if dir < 0 {
+			side = Buy
+		}
+		if pending := e.pendingExitForSideLocked(sym, side); pending != nil && pending.ForceChase {
+			pending.Initial = qty + e.pendingExitClosedQtyLocked(pending)
+			pending.Remaining = qty
+			continue
+		}
+		p := &livePendingExit{
+			Key: sym.key, Symbol: sym.contract, Side: side, Reason: reason, Tag: tagAll,
+			TriggeredAt: now, Qty: qty, Initial: qty, Remaining: qty, ForceChase: true, NextChaseAt: now,
+		}
+		interval, _, _ := e.chaseConfigFor(p)
+		fresh := e.feedOutage == nil && (!e.hasStatus || e.connected) && e.tickFreshLocked(sym, now)
+		qty = min(qty, e.availableCloseQtyLocked(sym, side))
+		if fresh && qty > 0 {
+			price, ok := e.aggressiveExitPriceLocked(sym, side)
+			if ok {
+				ids, err := e.submitCloseOrderLocked(sym, side, price, qty, reason, "risk", true, false, &liveOrderMeta{tag: tagAll})
+				if len(ids) > 0 {
+					p.OrderIDs = append(p.OrderIDs, ids...)
+					p.Attempts = 1
+					p.FirstPrice = price
+					p.LastPrice = price
+					p.NextChaseAt = now.Add(interval)
+				}
+				if err != nil {
+					e.logLocked("error", "%s 平仓报单失败：%v", sym.key, err)
 				}
 			} else {
-				e.logLocked("warn", "%s 行情不可用或已过期，暂不用缓存价平仓，等待行情恢复后自动平仓", sym.key)
+				e.logLocked("warn", "%s 尚无行情，等待行情恢复后自动平仓", sym.key)
 			}
-			e.pendingExits[pendingExitKey(sym.key, side, reason)] = p
+		} else if !fresh {
+			e.logLocked("warn", "%s 行情不可用或已过期，暂不用缓存价平仓，等待行情恢复后自动平仓", sym.key)
 		}
+		e.pendingExits[pendingExitKey(sym.key, side, reason, tagAll)] = p
 	}
 }
 
@@ -617,8 +1084,8 @@ func (e *LiveEngine) checkPositionRiskLocked(now time.Time) {
 			loss := points * float64(sym.pos.LongQty)
 			if hitLossLimit(points, loss, ratioLimit, e.cfg.Risk) {
 				if e.triggerPositionExitLocked(sym, Sell, sym.pos.LongQty, "单笔亏损止损", 0) {
-					e.logLocked("warn", "%s 单笔亏损止损：不利 %.4g 点，亏损 %.2f，已超价报单 %d 手",
-						sym.key, points, loss, sym.pos.LongQty)
+					e.logLocked("warn", "%s 单笔亏损止损：不利 %.4g 点，亏损 %.2f",
+						sym.key, points, loss)
 				}
 			}
 		}
@@ -627,8 +1094,8 @@ func (e *LiveEngine) checkPositionRiskLocked(now time.Time) {
 			loss := points * float64(sym.pos.ShortQty)
 			if hitLossLimit(points, loss, ratioLimit, e.cfg.Risk) {
 				if e.triggerPositionExitLocked(sym, Buy, sym.pos.ShortQty, "单笔亏损止损", 0) {
-					e.logLocked("warn", "%s 单笔亏损止损：不利 %.4g 点，亏损 %.2f，已超价报单 %d 手",
-						sym.key, points, loss, sym.pos.ShortQty)
+					e.logLocked("warn", "%s 单笔亏损止损：不利 %.4g 点，亏损 %.2f",
+						sym.key, points, loss)
 				}
 			}
 		}
@@ -652,9 +1119,15 @@ func (e *LiveEngine) recordStopFromFillLocked(sym *liveSymbol, f Fill, realized 
 		return
 	}
 	source := strings.TrimSpace(f.StrategyID)
-	manualSource := source == "" || strings.EqualFold(source, "manual")
-	riskSource := strings.EqualFold(source, "risk")
-	strategySource := !manualSource && !riskSource
+	meta := e.orderMetaForIDLocked(f.OrderID)
+	strategyMeta := meta != nil && meta.strategyOrder
+	manualSource := !strategyMeta && (source == "" || strings.EqualFold(source, "manual"))
+	riskSource := !strategyMeta && strings.EqualFold(source, "risk")
+	strategySource := strategyMeta || (!manualSource && !riskSource)
+	strategyKey := source
+	if strategyMeta {
+		strategyKey = e.strategyID
+	}
 	at := f.Time
 	if at.IsZero() {
 		at = time.Now()
@@ -669,9 +1142,13 @@ func (e *LiveEngine) recordStopFromFillLocked(sym *liveSymbol, f Fill, realized 
 	var eventKey string
 	switch {
 	case strategySource:
-		eventKey = "strategy:" + source + "|" + sym.key
+		eventKey = "strategy:" + strategyKey + "|" + sym.key
 	case riskSource:
-		eventKey = "risk:" + sym.key
+		tag := ""
+		if meta != nil && meta.tag != tagAll {
+			tag = meta.tag
+		}
+		eventKey = "risk:" + tag + "|" + sym.key
 	default:
 		eventKey = "manual:" + sym.key
 	}
@@ -692,11 +1169,31 @@ func (e *LiveEngine) recordStopFromFillLocked(sym *liveSymbol, f Fill, realized 
 		e.startManualStopCooldownLocked(sym.key, at)
 		return
 	}
+	if riskSource && explicitStop {
+		// A tag-scoped risk close belongs only to that bucket: a manual stop
+		// must not cool down/halt the strategy, and a strategy stop must not
+		// cancel manual open orders or block manual re-entry.
+		defaultTag, externalTag := e.defaultOrderTag(), e.externalOrderTag()
+		if meta != nil && defaultTag != externalTag {
+			switch meta.tag {
+			case defaultTag:
+				if e.strategyEnabled {
+					e.startStrategyStopCooldownLocked(e.strategyID, sym.key, at)
+				}
+				return
+			case externalTag:
+				e.startManualStopCooldownLocked(sym.key, at)
+				return
+			}
+			// tagAll or a custom tag can span both buckets; fall back to the
+			// legacy symbol-wide behavior below.
+		}
+	}
 	if manualSource || riskSource {
 		e.startManualStopCooldownLocked(sym.key, at)
 	}
 	if strategySource {
-		e.startStrategyStopCooldownLocked(source, sym.key, at)
+		e.startStrategyStopCooldownLocked(strategyKey, sym.key, at)
 	}
 	if riskSource && explicitStop && e.strategyEnabled {
 		e.startStrategyStopCooldownLocked(e.strategyID, sym.key, at)
@@ -716,6 +1213,9 @@ func (e *LiveEngine) startManualStopCooldownLocked(key string, at time.Time) {
 	e.logLocked("warn", "%s 止损：手动开仓冷却 %d 分钟，至 %s",
 		key, minutes, until.Format("15:04:05"))
 	e.cancelOpenOrdersForLocked(key, func(o Order) bool {
+		if meta := e.orderMeta[o.ID]; meta != nil && meta.strategyOrder {
+			return false
+		}
 		return o.StrategyID == "" || strings.EqualFold(o.StrategyID, "manual")
 	})
 }
@@ -734,7 +1234,11 @@ func (e *LiveEngine) startStrategyStopCooldownLocked(strategyID, key string, at 
 		e.logLocked("warn", "%s %s 止损：策略冷却 %d 分钟，至 %s",
 			key, strategyID, minutes, until.Format("15:04:05"))
 		e.cancelOpenOrdersForLocked(key, func(o Order) bool {
-			return o.StrategyID == strategyID
+			if meta := e.orderMeta[o.ID]; meta != nil {
+				return meta.strategyOrder
+			}
+			return strategyID != "" && !strings.EqualFold(strategyID, "manual") &&
+				!strings.EqualFold(strategyID, "risk") && o.StrategyID == strategyID
 		})
 	}
 	maxStops := e.cfg.Risk.StrategyMaxDailyStops
@@ -746,7 +1250,11 @@ func (e *LiveEngine) startStrategyStopCooldownLocked(strategyID, key string, at 
 	if count >= maxStops {
 		e.stopRisk.halted[mapKey] = true
 		e.cancelOpenOrdersForLocked(key, func(o Order) bool {
-			return o.StrategyID == strategyID
+			if meta := e.orderMeta[o.ID]; meta != nil {
+				return meta.strategyOrder
+			}
+			return strategyID != "" && !strings.EqualFold(strategyID, "manual") &&
+				!strings.EqualFold(strategyID, "risk") && o.StrategyID == strategyID
 		})
 		e.logLocked("error", "%s %s 今日止损 %d 次，已停跑至下一交易日", key, strategyID, count)
 		return
@@ -771,9 +1279,10 @@ func (e *LiveEngine) cancelOpenOrdersForLocked(key string, match func(Order) boo
 	}
 }
 
-func (e *LiveEngine) checkOpenCooldownLocked(key, strategyID string, now time.Time) error {
+func (e *LiveEngine) checkOpenCooldownLocked(key, strategyID string, meta *liveOrderMeta, now time.Time) error {
 	strategyID = strings.TrimSpace(strategyID)
-	if strategyID == "" || strings.EqualFold(strategyID, "manual") {
+	strategyOrder := meta != nil && meta.strategyOrder
+	if !strategyOrder && (strategyID == "" || strings.EqualFold(strategyID, "manual")) {
 		if e.cfg.Risk.ManualStopCooldownMin <= 0 {
 			return nil
 		}
@@ -782,7 +1291,7 @@ func (e *LiveEngine) checkOpenCooldownLocked(key, strategyID string, now time.Ti
 		}
 		return nil
 	}
-	if strings.EqualFold(strategyID, "risk") {
+	if !strategyOrder && strings.EqualFold(strategyID, "risk") {
 		return nil
 	}
 	mapKey := strategyID + "|" + key
@@ -816,11 +1325,8 @@ func formatLiveCooldown(d time.Duration) string {
 	return fmt.Sprintf("%d分%d秒", minutes, seconds)
 }
 
-func (e *LiveEngine) setStopsLocked(sym *liveSymbol, stop, take float64) {
-	if sym == nil {
-		return
-	}
-	if sym.tickSize > 0 {
+func (e *LiveEngine) alignStopLevels(sym *liveSymbol, stop, take float64) liveLevels {
+	if sym != nil && sym.tickSize > 0 {
 		stop = alignLivePrice(stop, sym.tickSize)
 		take = alignLivePrice(take, sym.tickSize)
 	}
@@ -830,21 +1336,68 @@ func (e *LiveEngine) setStopsLocked(sym *liveSymbol, stop, take float64) {
 	if take < 0 {
 		take = 0
 	}
-	sym.levels = liveLevels{Stop: stop, Take: take}
+	return liveLevels{Stop: stop, Take: take}
+}
+
+func (e *LiveEngine) setStopsForTagLocked(sym *liveSymbol, tag string, stop, take float64) {
+	if sym == nil {
+		return
+	}
+	lv := e.alignStopLevels(sym, stop, take)
+	e.setTagLevelsLocked(sym, tag, lv)
 	for _, dir := range []int{1, -1} {
 		s := sym.book.slice(dir)
 		for i := range *s {
-			(*s)[i].stop = stop
-			(*s)[i].target = take
-			if stop > 0 {
-				(*s)[i].risk = math.Abs((*s)[i].entryPx - stop)
+			if (*s)[i].tag != tag {
+				continue
+			}
+			(*s)[i].stop = lv.Stop
+			(*s)[i].target = lv.Take
+			if lv.Stop > 0 {
+				(*s)[i].risk = math.Abs((*s)[i].entryPx - lv.Stop)
 			} else {
 				(*s)[i].risk = 0
 			}
 		}
 	}
-	sym.pos.StopPrice = stop
-	sym.pos.TakePrice = take
+	display := e.displayLevelsLocked(sym)
+	sym.pos.StopPrice = display.Stop
+	sym.pos.TakePrice = display.Take
+	e.stateDirty = true
+	e.saveStateLocked()
+}
+
+// setStopsLocked keeps the legacy symbol-wide behavior: it updates every lot
+// and every stored tag level. Tag-aware callers should use SetStopsForTag.
+func (e *LiveEngine) setStopsLocked(sym *liveSymbol, stop, take float64) {
+	if sym == nil {
+		return
+	}
+	lv := e.alignStopLevels(sym, stop, take)
+	sym.levels = lv
+	if sym.tagLevels == nil {
+		sym.tagLevels = make(map[string]liveLevels)
+	}
+	sym.tagLevels[e.defaultOrderTag()] = lv
+	sym.tagLevels[e.externalOrderTag()] = lv
+	for _, dir := range []int{1, -1} {
+		s := sym.book.slice(dir)
+		for i := range *s {
+			(*s)[i].stop = lv.Stop
+			(*s)[i].target = lv.Take
+			if lv.Stop > 0 {
+				(*s)[i].risk = math.Abs((*s)[i].entryPx - lv.Stop)
+			} else {
+				(*s)[i].risk = 0
+			}
+			sym.tagLevels[(*s)[i].tag] = lv
+		}
+	}
+	for tag := range sym.tagLevels {
+		sym.tagLevels[tag] = lv
+	}
+	sym.pos.StopPrice = lv.Stop
+	sym.pos.TakePrice = lv.Take
 	e.stateDirty = true
 	e.saveStateLocked()
 }
@@ -865,6 +1418,8 @@ func (e *LiveEngine) ResetRisk() {
 		e.account.DayStartEquity = eq
 		e.account.DayPnL = 0
 	}
+	e.stateDirty = true
+	e.saveStateLocked()
 	e.logLocked("warn", "风控状态已重置，日内基准重置为 %.2f；止损冷却与策略止损次数已清零", eq)
 }
 

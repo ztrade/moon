@@ -1,0 +1,104 @@
+Go 1.27.4 linux/amd64, CGO_ENABLED=1
+2026-12-29 12:45 +08:00
+48 top-level review tests: 46 FAIL, 2 PASS.
+
+FAIL github.com/ztrade/moon/backtest TestReviewBarOutsideRange
+  review_backtest_test.go:124: bar entirely after To caused exit: [{Tag: Symbol:eb Seq:1 Dir:1 EntryTs:1796781660 ExitTs:1796781780 EntryPx:101 ExitPx:50 Lots:1 Contract: ExitContract: OpenID:1 StopPx:50 Risk:51 R:-1 Fees:2 Reason:stop}]
+FAIL github.com/ztrade/moon/backtest TestReviewConcurrentCacheWriters
+  review_backtest_test.go:151: 11 concurrent saves failed; first error: rename /tmp/TestReviewConcurrentCacheWriters1353353388/001/bars.csv.tmp /tmp/TestReviewConcurrentCacheWriters1353353388/001/bars.csv: no such file or directory
+FAIL github.com/ztrade/moon/backtest TestReviewConcurrentScheduleValidation
+  WARNING: DATA RACE
+  testing.go:1867: race detected during execution of test
+FAIL github.com/ztrade/moon/backtest TestReviewRollCacheMultiplier
+  review_backtest_test.go:92: cached=true close=1010 fresh=2020
+FAIL github.com/ztrade/moon/backtest TestReviewRollCausality
+  review_backtest_test.go:64: changing closing OI changed morning contract from ap2705 to ap2701
+FAIL github.com/ztrade/moon/backtest TestReviewSavedBacktestPosition
+  review_backtest_test.go:21: saved pre-fill bar reports {Dir:1 Lots:90}
+FAIL github.com/ztrade/moon/backtest TestReviewViewAppend
+  review_backtest_test.go:46: appending to returned window changed subsequent cached quote to [{  70 888 0 0 0 0 0 0  0 0 [{0 0} {0 0} {0 0} {0 0} {0 0}] [{0 0} {0 0} {0 0} {0 0} {0 0}]}]
+FAIL github.com/ztrade/moon/backtest TestReviewZeroEquityReturn
+  review_backtest_test.go:102: single: got [0.10000000000000009], missing final -100%
+  review_backtest_test.go:102: portfolio: got [0.10000000000000009], missing final -100%
+FAIL github.com/ztrade/moon/live TestReviewAddSymbolDuringStart
+  review_live_test.go:391: engine registered rb2701, feed subscribed to [AP2701]
+FAIL github.com/ztrade/moon/live TestReviewBarCloseOnIdleQuote
+  review_live_test.go:196: completed minute had a trade; OnBar callbacks at next-minute quote=0
+FAIL github.com/ztrade/moon/live TestReviewCloseAfterBrokerStreamEnded
+  review_live_test.go:183: reported ready with the trading event channel already closed
+FAIL github.com/ztrade/moon/live TestReviewConcurrentStart
+  review_live_test.go:483: concurrent Start reported success for an engine whose feed failed to start
+FAIL github.com/ztrade/moon/live TestReviewDistinctFillsInQueryWindow
+  review_live_test.go:510: external buy included in snapshot, separate identical local buy after data capture; expected 2 until next reconciliation, got [{AP2701 1 0 1 0 0 0 0 0 101 0 101 0 0 10 0 0}]
+FAIL github.com/ztrade/moon/live TestReviewExpiredActiveOrder
+  review_live_test.go:148: active order disappeared: 委托 ORD-000001 不存在
+FAIL github.com/ztrade/moon/live TestReviewFilledOpenLimit
+  review_live_test.go:55: two opens against 1-lot cap: [{ORD-000001  AP2701 CZCE 买 开仓 101 1 open manual} {ORD-000002  AP2701 CZCE 买 开仓 101 1 again manual}]
+FAIL github.com/ztrade/moon/live TestReviewFlattenActiveClose
+  review_live_test.go:106: 1 long, first close cancel unconfirmed, requests=[{ORD-000001  AP2701 CZCE 卖 平仓 105 1 close manual} {ORD-000002  AP2701 CZCE 卖 平仓 99 1 手动平仓 risk}]
+FAIL github.com/ztrade/moon/live TestReviewFreezeAtStop
+  review_previous_test.go:24: stop orders 0, want 1 after release
+FAIL github.com/ztrade/moon/live TestReviewGapThroughStop
+  review_live_test.go:453: long filled at 90 through its stop 95, still long at 89 with stop cleared and no close order
+FAIL github.com/ztrade/moon/live TestReviewGenericCloseScope
+  review_live_test.go:350: 5 long, 3 reserved (2 manual + 1 strategy); expected strategy exit for remaining 2, got [{ORD-000001  AP2701 CZCE 卖 平仓 110 3 manual manual}]
+FAIL github.com/ztrade/moon/live TestReviewGlobalStops
+  review_previous_test.go:101: broker received no stop; displayed position=[{Symbol:AP2701 LongQty:1 ShortQty:0 LongToday:1 ShortToday:0 LongYd:0 ShortYd:0 LongFrozen:0 ShortFrozen:0 LongAvg:101 ShortAvg:0 Last:94 Realized:0 Unrealized:-7 Multiplier:10 StopPrice:95 TakePrice:0}] tags=[{Key:ap Symbol:AP2701 Tag:manual LongQty:1 ShortQty:0 StopPrice:0 TakePrice:0} {Key:ap Symbol:AP2701 Tag: LongQty:0 ShortQty:0 StopPrice:95 TakePrice:0}]
+FAIL github.com/ztrade/moon/live TestReviewInvalidOrder
+  unknown_offset  review_live_test.go:41: invalid request accepted: [{ClientID:ORD-000001 OrderRef: Symbol:AP2701 Exchange:CZCE Side:买 Offset:- Price:101 Qty:1 Reason:manual StrategyID:manual}]
+  NaN_price  review_live_test.go:41: invalid request accepted: [{ClientID:ORD-000001 OrderRef: Symbol:AP2701 Exchange:CZCE Side:买 Offset:开仓 Price:NaN Qty:1 Reason:manual StrategyID:manual}]
+FAIL github.com/ztrade/moon/live TestReviewLateOpenAlreadyClosed
+  review_previous_test.go:43: broker already flat; position = [{Symbol:AP2701 LongQty:1 ShortQty:0 LongToday:1 ShortToday:0 LongYd:0 ShortYd:0 LongFrozen:0 ShortFrozen:0 LongAvg:101 ShortAvg:0 Last:101 Realized:9 Unrealized:0 Multiplier:10 StopPrice:0 TakePrice:0}]
+PASS github.com/ztrade/moon/live TestReviewLocalQueryPermutations
+  36/36 leaf cases passed.
+FAIL github.com/ztrade/moon/live TestReviewMarginReservation
+  review_live_test.go:66: available margin 10.1, each open requires 10, placed 2
+FAIL github.com/ztrade/moon/live TestReviewNewExternalFreeze
+  review_previous_test.go:86: excess close accepted [{ClientID:ORD-000001 OrderRef: Symbol:AP2701 Exchange:CZCE Side:卖 Offset:平仓 Price:105 Qty:1 Reason:third StrategyID:manual}]
+FAIL github.com/ztrade/moon/live TestReviewOlderTickRewindsQuote
+  review_live_test.go:206: latest quote regressed to 1.797300121e+09, price 80
+FAIL github.com/ztrade/moon/live TestReviewOrderIDsAcrossExchanges
+  review_live_test.go:134: 2 exchanges, 2 orders, retained [{ID:client-a OrderRef: OrderSysID:000001 Exchange:SHFE Symbol:rb2701 Side:卖 Offset:开仓 Price:0 Qty:2 Filled:0 Status:已报 Time:0001-01-01 00:00:00 +0000 UTC Reason: StrategyID: Synthetic:false}]
+FAIL github.com/ztrade/moon/live TestReviewOtherStrategyCloses
+  review_previous_test.go:73: positions=[] tags=[{ap AP2701 strategy 1 0 0 0}] trades=[]
+FAIL github.com/ztrade/moon/live TestReviewProtectiveOpen
+  review_live_test.go:25: reduce-only protective request sent: [{ClientID:ORD-000001 OrderRef: Symbol:AP2701 Exchange:CZCE Side:买 Offset:开仓 Price:101 Qty:1 Reason:protection StrategyID:risk}]
+FAIL github.com/ztrade/moon/live TestReviewReadOnlyCancels
+  review_live_test.go:76: read-only sent cancels [existing]
+FAIL github.com/ztrade/moon/live TestReviewReconcileRealizedDates
+  review_live_test.go:305: after one generic close, book today/yd=1/0, broker view=0/1
+FAIL github.com/ztrade/moon/live TestReviewReservedStrategyNameCancelsManual
+  review_live_test.go:324: strategy CancelAll canceled GUI manual order: [ORD-000001]
+FAIL github.com/ztrade/moon/live TestReviewRestoreDate
+  review_previous_test.go:63: restored [{Key:ap Symbol:AP2701 Tag:manual LongQty:1 ShortQty:0 StopPrice:80 TakePrice:0}]
+FAIL github.com/ztrade/moon/live TestReviewRiskStateSurvivesRestart
+  review_live_test.go:429: restart during same trading day cleared daily halt
+FAIL github.com/ztrade/moon/live TestReviewRiskStoppedLateOpen
+  review_live_test.go:94: risk triggered=true; long=1; closing requests=0
+FAIL github.com/ztrade/moon/live TestReviewSavedPosition
+  review_live_test.go:220: saved flat callback sees subsequent position {Dir:1 Lots:1}
+FAIL github.com/ztrade/moon/live TestReviewScopedStopCooldown
+  review_live_test.go:170: manual stop halted strategy map[test|ap:true]
+FAIL github.com/ztrade/moon/live TestReviewStateStopsBeforeStartupClose
+  review_live_test.go:405: pre-baseline close permanently booked without its round; trades=[] tags=[{ap AP2701 strategy 1 0 0 0}]
+FAIL github.com/ztrade/moon/live TestReviewSyntheticPartial
+  review_live_test.go:294: actual order 1/4 but row={ID:external-4 OrderRef: OrderSysID: Exchange:CZCE Symbol:AP2701 Side:买 Offset:开仓 Price:101 Qty:4 Filled:1 Status:全部成交 Time:0001-01-01 00:00:00 +0000 UTC Reason:成交开仓 StrategyID: Synthetic:false}, reserved=0
+PASS github.com/ztrade/moon/live TestReviewTerminalOrderReopened
+FAIL github.com/ztrade/moon/live/ctp TestReviewCTPDynamicMultiplier
+  review_ctp_test.go:96: same contract and quote: startup last=1010, dynamically subscribed last=101
+FAIL github.com/ztrade/moon/live/ctp TestReviewCTPEventBacklog
+  review_ctp_test.go:120: fill lost when broker queue filled with log events
+FAIL github.com/ztrade/moon/live/ctp TestReviewCTPExternalWorking
+  review_ctp_test.go:49: untracked external working order produced no event
+FAIL github.com/ztrade/moon/live/ctp TestReviewCTPForcedClose
+  review_ctp_test.go:17: CTP flag 2 mapped to 开仓
+  review_ctp_test.go:17: CTP flag 5 mapped to 开仓
+  review_ctp_test.go:17: CTP flag 6 mapped to 开仓
+FAIL github.com/ztrade/moon/live/ctp TestReviewCTPQuoteDayFallback
+  review_ctp_test.go:65: Friday night fallback gave 20261218; want Monday or engine fallback
+FAIL github.com/ztrade/moon/live/ctp TestReviewCTPTradingDayIDs
+  review_ctp_test.go:35: two trading days got identical fill ID "CZCE-99-0"
+FAIL github.com/ztrade/moon/live/history TestReviewOutOfRangeHistory
+  review_history_test.go:25: requested recent history, received bar from 2000 as successful warmup: 946684800
+FAIL github.com/ztrade/moon/live/runner TestReviewRunnerTags
+  review_runner_test.go:29: runner dropped both configured tags

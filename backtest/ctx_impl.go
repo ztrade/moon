@@ -10,8 +10,11 @@ import (
 // ★ 关键：它只持有 engine 的引用和第 k 根的索引，History() 的右端恒为 k。
 // 策略拿不到 k 之后的任何数据——这是 as-of 的结构性保证。
 type ctxImpl struct {
-	e *engine
-	k int
+	position Position
+	e        *engine
+	k        int
+	contract string
+	adjust   *rollAdjust
 	// tick 仅在 OnTick 回调内非空；OnBar 时为 nil。
 	tick *Tick
 	// bar 为 true 表示在 OnBar 回调里：第 k 根已收盘，History 可以包含它。
@@ -47,9 +50,9 @@ func (c *ctxImpl) History(n int) []Bar {
 	}
 	out := make([]Bar, hi-lo+1)
 	copy(out, c.e.cfg.Bars[lo:hi+1])
-	if c.e.adjust != nil {
+	if c.adjust != nil {
 		for i := range out {
-			c.e.adjust.apply(&out[i], c.e.cfg.RollSchedule)
+			c.adjust.apply(&out[i], c.e.cfg.RollSchedule)
 		}
 	}
 	return out
@@ -66,7 +69,7 @@ func (c *ctxImpl) Now() int64 {
 func (c *ctxImpl) Symbol() string { return c.e.spec.Code }
 
 // Contract 当前正在交易的真实合约（换月回测里随换月切换；无映射时为空或配置值）。
-func (c *ctxImpl) Contract() string { return c.e.contract }
+func (c *ctxImpl) Contract() string { return c.contract }
 
 // Symbols 单品种回测的品种全集只有当前品种。
 func (c *ctxImpl) Symbols() []string { return []string{c.e.spec.Code} }
@@ -79,14 +82,14 @@ func (c *ctxImpl) HistoryOf(symbol string, n int) []Bar {
 	return c.History(n)
 }
 
-func (c *ctxImpl) Position() Position { return c.e.pos }
+func (c *ctxImpl) Position() Position { return c.position }
 
 // PositionOf 单品种回测里只有当前品种有仓。
 func (c *ctxImpl) PositionOf(symbol string) Position {
 	if !strings.EqualFold(strings.TrimSpace(symbol), c.e.spec.Code) {
 		return Position{}
 	}
-	return c.e.pos
+	return c.position
 }
 
 // Equity 当前权益。
